@@ -1,0 +1,100 @@
+use crate::digest;
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, Read},
+    path::{Component, Path, PathBuf},
+};
+
+pub(super) type Result<T> = std::result::Result<T, String>;
+pub(crate) struct Workspace {
+    pub(super) root: PathBuf,
+    seen: HashMap<PathBuf, String>,
+}
+
+impl Workspace {
+    pub fn new(root: &Path) -> io::Result<Self> {
+        Ok(Self {
+            root: root.canonicalize()?,
+            seen: HashMap::new(),
+        })
+    }
+
+    // Validate every existing component, including the parent of a new file.
+    // A broken symlink is never a missing directory.
+    pub(super) fn resolve(&self, name: &str, create: bool) -> Result<PathBuf> {
+        let path = Path::new(name);
+        if name.is_empty() {
+            return Err("empty path".into());
+        }
+        let mut current = self.root.clone();
+        for part in path.strip_prefix(&self.root).unwrap_or(path).components() {
+            match part {
+                Component::CurDir => continue,
+                Component::Normal(name) => current.push(name),
+                _ => return Err("path outside workspace".into()),
+            }
+            match current.symlink_metadata() {
+                Ok(m) if m.is_symlink() => {
+                    current = current.canonicalize().map_err(|e| e.to_string())?;
+                    if !current.starts_with(&self.root) {
+                        return Err("symlink outside workspace".into());
+                    }
+                }
+                Ok(_) => (),
+                Err(e) if create && e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        if current
+            .components()
+            .any(|part| part.as_os_str() == ".jingwei")
+        {
+            return Err("private jingwei data".into());
+        }
+        Ok(current)
+    }
+
+    pub fn clear_reads(&mut self) {
+        self.seen.clear()
+    }
+    pub(super) fn note(&mut self, path: PathBuf, bytes: &[u8]) {
+        self.seen.insert(path, digest(bytes));
+    }
+    pub(super) fn was_read(&self, path: &Path) -> bool {
+        self.seen.contains_key(path)
+    }
+
+    pub(super) fn check(&self, path: &Path, bytes: &[u8]) -> Result<String> {
+        let seen = self.seen.get(path).ok_or("use Read before Edit")?;
+        if *seen != digest(bytes) {
+            return Err("file changed on disk; Read again".into());
+        }
+        Ok(seen.clone())
+    }
+    pub fn instructions(&self) -> Result<String> {
+        match self.root.join("AGENTS.md").symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            _ => text(&self.resolve("AGENTS.md", false)?),
+        }
+    }
+}
+
+pub(super) const FILE_LIMIT: u64 = 8 * 1024 * 1024;
+pub(super) fn text(path: &Path) -> Result<String> {
+    let meta = path.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("expected a regular file".into());
+    }
+    if meta.len() > FILE_LIMIT {
+        return Err("file exceeds 8 MiB".into());
+    }
+    let mut buf = String::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(FILE_LIMIT + 1).read_to_string(&mut buf))
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > FILE_LIMIT || buf.contains('\0') {
+        return Err("expected UTF-8 text up to 8 MiB".into());
+    }
+    Ok(buf)
+}

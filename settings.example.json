@@ -1,0 +1,17 @@
+{
+  "default_model": "main/YOUR_MODEL",
+  "default_effort": "high",
+  "providers": {
+    "main": {
+      "base_url": "https://api.anthropic.com",
+      "api_key": "YOUR_API_KEY",
+      "models": {
+        "YOUR_MODEL": {
+          "max_tokens": 8192,
+          "context_size": 200000
+        }
+      }
+    }
+  },
+  "max_turns": 100
+}

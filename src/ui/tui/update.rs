@@ -5,7 +5,7 @@
 //! unit-tested without a terminal.
 
 use super::model::{App, Completion, CompletionItem, CompletionKind, Mode, Row, Scroll, Task};
-use crate::ui::{agent_tag, AgentId, AgentMsg, Msg, TurnState};
+use crate::ui::Msg;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::time::Duration;
 
@@ -14,12 +14,7 @@ use std::time::Duration;
 pub enum Action {
     /// The user submitted this task text.
     Submit(String),
-    /// Ctrl-C: cancel the running agent (first press) / stop the
-    /// background agents (second press, when there are any) / exit
-    /// (last press).
     Cancel,
-    /// Ctrl-C, the ladder's middle step: stop every background agent.
-    StopWorkers,
     /// Nothing — just redraw.
     None,
 }
@@ -55,13 +50,6 @@ fn tick(app: &mut App, dt: Duration) -> Action {
     if let Some(t) = &mut app.status.task {
         t.elapsed += dt;
     }
-    // every live agent keeps its own clock, on the same measured deltas
-    // the main's task clock runs on
-    for buf in app.agents.values_mut() {
-        if !buf.state.is_terminal() {
-            buf.elapsed += dt;
-        }
-    }
     Action::None
 }
 
@@ -69,12 +57,14 @@ fn msg(app: &mut App, m: Msg) -> Action {
     match m {
         Msg::Banner(b) => app.rows.push(Row::Line(b)),
         Msg::TaskBegin(t) => {
-            app.status.task = Some(Task { text: t.clone(), elapsed: Duration::ZERO });
+            app.status.task = Some(Task {
+                text: t.clone(),
+                elapsed: Duration::ZERO,
+            });
             // each task starts with a tight pane; the floor grows with
             // its live rows and holds through the folds between
             app.status.pane_floor = 0;
             app.cancel_sent = false;
-            app.workers_stopped = false;
             app.scroll = Scroll::Tail;
             // a run boundary proves no request is in flight: a reading
             // the last run left open (a request that never sent its
@@ -90,13 +80,16 @@ fn msg(app: &mut App, m: Msg) -> Action {
             app.fold_thought();
             app.status.task = None;
             app.cancel_sent = false;
-            app.workers_stopped = false;
             app.rows.push(Row::Sep);
         }
         Msg::Text(t) => app.push_text(&t),
         Msg::Think(t) => app.push_think(&t),
         Msg::ThinkEnd => app.fold_thought(),
-        Msg::Tool { name, summary, output } => {
+        Msg::Tool {
+            name,
+            summary,
+            output,
+        } => {
             app.fold_tool(format!("[{name}] {summary}"), output);
         }
         Msg::Note { sev, text } => {
@@ -114,53 +107,21 @@ fn msg(app: &mut App, m: Msg) -> Action {
             // the live count refines the reading the `Usage` carried;
             // the pending copy must carry it too, or the total
             // under-counts the output of the request it belongs to
-            if let Some(p) = app.status.pending.as_mut() { p.output = n; }
+            if let Some(p) = app.status.pending.as_mut() {
+                p.output = n;
+            }
         }
         Msg::Done => {
             // the reading the request opened, folded exactly once; a
             // `Done` that closes nothing folds nothing
-            if let Some(u) = app.status.pending.take() { app.status.total.add(&u); }
+            if let Some(u) = app.status.pending.take() {
+                app.status.total.add(&u);
+            }
             app.flush_partial();
             app.fold_thought();
         }
-        // A background agent's event: it lands in the transcript, tagged
-        // with the agent's id.
-        Msg::FromAgent { id, event } => agent_event(app, id, *event),
     }
     Action::None
-}
-
-/// A background agent's event.
-///
-/// The main agent's stream is the live pane; a worker's is folded into
-/// the transcript with the agent's tag on every line. A worker's tool
-/// call is a complete event, so it lands the moment it arrives; its
-/// prose is buffered and lands when the agent ends, so two speakers'
-/// prose never interleaves in the transcript.
-fn agent_event(app: &mut App, id: AgentId, ev: AgentMsg) {
-    match ev {
-        // the start names the agent and nothing else: the label is for
-        // the completion line and the bar's chip
-        AgentMsg::Started { label } => {
-            let buf = app.agents.entry(id).or_default();
-            buf.label = label;
-            buf.state = TurnState::InProgress;
-        }
-        AgentMsg::Text(t) => app.push_agent_text(id, &t),
-        AgentMsg::Think(t) => app.push_agent_think(id, &t),
-        AgentMsg::ThinkEnd => app.fold_agent_thought(id),
-        AgentMsg::Tool { name, summary, output } => app.fold_agent_tool(id, &name, summary, output),
-        // the tag in front of the note; the note's own spacing is its own.
-        // The main's live line lands first — the same order the main's
-        // own note keeps, so the transcript reads in the order the
-        // screen did.
-        AgentMsg::Note { sev, text } => {
-            app.flush_partial();
-            let tag = agent_tag(id);
-            app.rows.push(Row::Note(sev, format!("{tag}{text}")));
-        }
-        AgentMsg::Finished { state, report } => app.finish_agent(id, state, report),
-    }
 }
 
 fn key(app: &mut App, k: KeyEvent) -> Action {
@@ -183,7 +144,9 @@ fn key(app: &mut App, k: KeyEvent) -> Action {
 /// relevant position (or `""` when the user just typed a space).
 pub fn detect_completion(text: &str) -> Option<(CompletionKind, String)> {
     let text = text.trim_start();
-    if text.is_empty() || !text.starts_with('/') { return None; }
+    if text.is_empty() || !text.starts_with('/') {
+        return None;
+    }
     let body = &text[1..];
     let trimmed = body.trim_end();
     let trailing_space = body.len() > trimmed.len();
@@ -197,36 +160,22 @@ pub fn detect_completion(text: &str) -> Option<(CompletionKind, String)> {
     let cmd = tokens[0];
     let rest = tokens.len() - 1;
 
+    let argument = if cmd == "effort" {
+        CompletionKind::EffortArg
+    } else {
+        CompletionKind::ModelArg
+    };
     match cmd {
         // Commands that take no arguments: once the user has typed the
         // full name (and a trailing space, signalling they mean it),
         // the menu closes — there is nothing to complete.
-        "exit" | "quit" | "help" if trailing_space || rest >= 1 => None,
-        // `/model [arg]` — one optional profile key.
-        "model" => match (rest, trailing_space) {
+        "quit" | "help" if trailing_space || rest >= 1 => None,
+        // `/model [arg]` — one optional model key.
+        "model" | "effort" => match (rest, trailing_space) {
             (0, false) => Some((CompletionKind::Command, cmd.to_string())),
-            (0, true) => Some((CompletionKind::ModelArg, String::new())),
-            (1, false) => Some((CompletionKind::ModelArg, tokens[1].to_string())),
+            (0, true) => Some((argument, String::new())),
+            (1, false) => Some((argument, tokens[1].to_string())),
             (1, true) => None,
-            _ => None,
-        },
-        // `/mcp <sub> [<server>]` — subcommand name, then server tag.
-        "mcp" => match (rest, trailing_space) {
-            (0, false) => Some((CompletionKind::Command, cmd.to_string())),
-            (0, true) => Some((CompletionKind::McpSub, String::new())),
-            (1, false) => Some((CompletionKind::McpSub, tokens[1].to_string())),
-            (1, true) => Some((CompletionKind::McpServer, String::new())),
-            (2, false) => Some((CompletionKind::McpServer, tokens[2].to_string())),
-            _ => None,
-        },
-        // `/agents [<sub> [<id>]]` — the subcommand, then the id of a
-        // live worker.
-        "agents" => match (rest, trailing_space) {
-            (0, false) => Some((CompletionKind::Command, cmd.to_string())),
-            (0, true) => Some((CompletionKind::AgentsSub, String::new())),
-            (1, false) => Some((CompletionKind::AgentsSub, tokens[1].to_string())),
-            (1, true) => Some((CompletionKind::AgentsId, String::new())),
-            (2, false) => Some((CompletionKind::AgentsId, tokens[2].to_string())),
             _ => None,
         },
         // Unknown command being typed: keep offering command names as
@@ -243,7 +192,7 @@ pub fn detect_completion(text: &str) -> Option<(CompletionKind, String)> {
 
 /// Sync `app.completion` with what the input currently asks for.
 /// `candidates_for` supplies the filtered list for whatever
-/// kind/prefix the menu now shows; the closure captures settings/hub so
+/// kind/prefix the menu now shows; the closure captures settings so
 /// `App` stays pure of its own devices.
 ///
 /// Selection is preserved across same-kind+same-prefix refreshes (so
@@ -305,8 +254,12 @@ pub fn completion_down(app: &mut App) {
 /// inserted. Returns whether anything happened — the caller can ignore
 /// it (Tab when nothing is selected is just a no-op).
 pub fn apply_completion(app: &mut App) -> bool {
-    let Some(c) = app.completion.as_ref() else { return false };
-    let Some(item) = c.candidates.get(c.selected).cloned() else { return false };
+    let Some(c) = app.completion.as_ref() else {
+        return false;
+    };
+    let Some(item) = c.candidates.get(c.selected).cloned() else {
+        return false;
+    };
     let prefix = c.prefix.clone();
 
     // The prefix lives at the caret. For command completion the prefix
@@ -322,7 +275,9 @@ pub fn apply_completion(app: &mut App) -> bool {
     let mut new_text = String::with_capacity(app.input.text.len() + item.insert.len() + 1);
     new_text.push_str(&app.input.text[..replace_start]);
     new_text.push_str(&item.insert);
-    if trailing_space { new_text.push(' '); }
+    if trailing_space {
+        new_text.push(' ');
+    }
     new_text.push_str(&app.input.text[cur..]);
     app.input.text = new_text;
     app.input.cursor = replace_start + item.insert.len() + if trailing_space { 1 } else { 0 };
@@ -334,29 +289,17 @@ pub fn apply_completion(app: &mut App) -> bool {
     true
 }
 
-/// The Ctrl-C ladder, while a task runs.
-///
-/// The first press cancels the turn, the second stops the background
-/// agents, the last exits. The middle step exists only when there is a
-/// worker to stop: a step that does nothing is not a step, and without
-/// a worker the ladder is exactly what it has always been — cancel,
-/// then exit.
 fn ctrl_c_ladder(app: &mut App) -> Action {
     if !app.cancel_sent {
         app.cancel_sent = true;
         return Action::Cancel;
-    }
-    if !app.workers_stopped && app.fleet.has_live_workers() {
-        app.workers_stopped = true;
-        return Action::StopWorkers;
     }
     app.quit = true;
     Action::None
 }
 
 fn input_mode(app: &mut App, k: KeyEvent) -> Action {
-    // Ctrl-C outranks mode: while a task runs it cancels, then stops the
-    // background agents, then exits.
+    // Cancel first, then exit.
     if matches!(k.code, KeyCode::Char('c')) && k.modifiers.contains(KeyModifiers::CONTROL) {
         if app.working() {
             return ctrl_c_ladder(app);
@@ -369,11 +312,26 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
     // menu is up, these keys belong to it, not to the cursor.
     if app.completion.is_some() {
         match k.code {
-            KeyCode::Tab => { apply_completion(app); return Action::None; }
-            KeyCode::BackTab => { completion_up(app); return Action::None; }
-            KeyCode::Esc => { dismiss_completion(app); return Action::None; }
-            KeyCode::Up => { completion_up(app); return Action::None; }
-            KeyCode::Down => { completion_down(app); return Action::None; }
+            KeyCode::Tab => {
+                apply_completion(app);
+                return Action::None;
+            }
+            KeyCode::BackTab => {
+                completion_up(app);
+                return Action::None;
+            }
+            KeyCode::Esc => {
+                dismiss_completion(app);
+                return Action::None;
+            }
+            KeyCode::Up => {
+                completion_up(app);
+                return Action::None;
+            }
+            KeyCode::Down => {
+                completion_down(app);
+                return Action::None;
+            }
             KeyCode::Enter => {
                 // Enter still submits; if a row is highlighted, apply it first.
                 apply_completion(app);
@@ -401,20 +359,16 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
     match k.code {
         // Shift-Enter (and Ctrl-Enter, where the terminal reports it)
         // break the line instead of submitting
-        KeyCode::Enter if k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL) => {
+        KeyCode::Enter
+            if k.modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL) =>
+        {
             input_insert(app, "\n");
             Action::None
         }
         KeyCode::Enter => {
             let line = app.input.text.trim().to_string();
             if line.is_empty() {
-                return Action::None;
-            }
-            // `/exit` is a command, not a task: it submits nothing and
-            // recalls nothing — the line clears and the REPL quits
-            if crate::ui::is_exit(&line) {
-                input_clear(app);
-                app.quit = true;
                 return Action::None;
             }
             app.input.history.push(line.clone());
@@ -432,7 +386,9 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
         // input line is invisible: it would be typed, and never seen.
         KeyCode::Char(c)
             if !c.is_control()
-                && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                && !k
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
         {
             input_insert(app, &c.to_string());
             Action::None
@@ -472,7 +428,9 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
         }
         KeyCode::End => {
             let i = app.input.caret();
-            let end = app.input.text[i..].find('\n').map_or(app.input.text.len(), |p| i + p);
+            let end = app.input.text[i..]
+                .find('\n')
+                .map_or(app.input.text.len(), |p| i + p);
             app.input.cursor = end;
             Action::None
         }
@@ -557,7 +515,10 @@ fn browse(app: &mut App) {
 /// Byte offset of the start of the grapheme before `i` (0 at the front).
 fn prev_grapheme_start(text: &str, i: usize) -> usize {
     use unicode_segmentation::UnicodeSegmentation;
-    text[..i].grapheme_indices(true).next_back().map_or(0, |(s, _)| s)
+    text[..i]
+        .grapheme_indices(true)
+        .next_back()
+        .map_or(0, |(s, _)| s)
 }
 
 /// Byte offset just past the grapheme at `i` (`i` when at the end).
@@ -620,7 +581,11 @@ fn history(app: &mut App, d: i32) {
     }
     let max = h.len();
     let pos = app.input.hist_pos.min(max);
-    let next = if d < 0 { pos.saturating_sub(1) } else { (pos + 1).min(max) };
+    let next = if d < 0 {
+        pos.saturating_sub(1)
+    } else {
+        (pos + 1).min(max)
+    };
     app.input.hist_pos = next;
     app.input.text = if next == max {
         app.input.draft.clone().unwrap_or_default()
@@ -632,20 +597,30 @@ fn history(app: &mut App, d: i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::model::TICK;
-    use crate::ui::{AgentId, AgentMsg, Sev, TurnState, Usage};
+    use super::*;
+    use crate::ui::Usage;
     use crossterm::event::{KeyEventKind, KeyEventState};
 
     fn key(code: KeyCode, mods: KeyModifiers) -> Ev {
-        Ev::Key(KeyEvent { code, modifiers: mods, kind: KeyEventKind::Press, state: KeyEventState::NONE })
+        Ev::Key(KeyEvent {
+            code,
+            modifiers: mods,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        })
     }
 
     /// A key event of a given kind: a terminal that reports event types
     /// sends a release for every press, and a repeat for every
     /// auto-repeat.
     fn key_kind(code: KeyCode, mods: KeyModifiers, kind: KeyEventKind) -> Ev {
-        Ev::Key(KeyEvent { code, modifiers: mods, kind, state: KeyEventState::NONE })
+        Ev::Key(KeyEvent {
+            code,
+            modifiers: mods,
+            kind,
+            state: KeyEventState::NONE,
+        })
     }
 
     fn drive(app: &mut App, evs: Vec<Ev>) -> Vec<Action> {
@@ -689,7 +664,10 @@ mod tests {
         type_str(&mut a, "e\u{301}x"); // é as e + combining acute, then x
         drive(&mut a, vec![key(KeyCode::Left, KeyModifiers::NONE)]); // caret after the é, before x
         drive(&mut a, vec![key(KeyCode::Backspace, KeyModifiers::NONE)]);
-        assert_eq!(a.input.text, "x", "the whole grapheme went, not its mark alone");
+        assert_eq!(
+            a.input.text, "x",
+            "the whole grapheme went, not its mark alone"
+        );
         assert_eq!(a.input.cursor, 0);
     }
 
@@ -699,7 +677,10 @@ mod tests {
     fn a_committed_chinese_line_lands_whole() {
         let mut a = App::new();
         type_str(&mut a, "精卫填海");
-        assert_eq!(a.input.text, "精卫填海", "every character the IME sent is here");
+        assert_eq!(
+            a.input.text, "精卫填海",
+            "every character the IME sent is here"
+        );
         assert_eq!(a.input.cursor, "精卫填海".len(), "the caret is at the end");
         // and a pasted one lands whole too
         let mut b = App::new();
@@ -712,11 +693,31 @@ mod tests {
     #[test]
     fn a_key_release_does_nothing() {
         let mut a = App::new();
-        drive(&mut a, vec![key_kind(KeyCode::Char('a'), KeyModifiers::NONE, KeyEventKind::Press)]);
-        drive(&mut a, vec![key_kind(KeyCode::Char('a'), KeyModifiers::NONE, KeyEventKind::Release)]);
+        drive(
+            &mut a,
+            vec![key_kind(
+                KeyCode::Char('a'),
+                KeyModifiers::NONE,
+                KeyEventKind::Press,
+            )],
+        );
+        drive(
+            &mut a,
+            vec![key_kind(
+                KeyCode::Char('a'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )],
+        );
         assert_eq!(a.input.text, "a", "the release did not type a second 'a'");
-        let acts =
-            drive(&mut a, vec![key_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release)]);
+        let acts = drive(
+            &mut a,
+            vec![key_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )],
+        );
         assert_eq!(acts, vec![Action::None], "a released Enter does not submit");
         assert_eq!(a.input.text, "a", "the text is still there");
     }
@@ -726,8 +727,18 @@ mod tests {
     #[test]
     fn a_key_repeat_types_again() {
         let mut a = App::new();
-        drive(&mut a, vec![key_kind(KeyCode::Char('a'), KeyModifiers::NONE, KeyEventKind::Repeat)]);
-        assert_eq!(a.input.text, "a", "the repeat typed, like the press it repeats");
+        drive(
+            &mut a,
+            vec![key_kind(
+                KeyCode::Char('a'),
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat,
+            )],
+        );
+        assert_eq!(
+            a.input.text, "a",
+            "the repeat typed, like the press it repeats"
+        );
     }
 
     /// A control character is not text: a terminal that has text but no
@@ -736,7 +747,14 @@ mod tests {
     #[test]
     fn a_control_character_is_not_text() {
         let mut a = App::new();
-        drive(&mut a, vec![key_kind(KeyCode::Char('\0'), KeyModifiers::NONE, KeyEventKind::Press)]);
+        drive(
+            &mut a,
+            vec![key_kind(
+                KeyCode::Char('\0'),
+                KeyModifiers::NONE,
+                KeyEventKind::Press,
+            )],
+        );
         assert_eq!(a.input.text, "", "a NUL is not typed");
         assert_eq!(a.input.cursor, 0, "and the caret did not move");
     }
@@ -748,7 +766,10 @@ mod tests {
         drive(&mut a, vec![key(KeyCode::Char('w'), KeyModifiers::CONTROL)]);
         assert_eq!(a.input.text, "one two ", "Ctrl-W kills 'three'");
         drive(&mut a, vec![key(KeyCode::Char('w'), KeyModifiers::CONTROL)]);
-        assert_eq!(a.input.text, "one", "Ctrl-W kills 'two' with the space before it");
+        assert_eq!(
+            a.input.text, "one",
+            "Ctrl-W kills 'two' with the space before it"
+        );
         drive(&mut a, vec![key(KeyCode::Char('u'), KeyModifiers::CONTROL)]);
         assert_eq!(a.input.text, "");
     }
@@ -799,13 +820,19 @@ mod tests {
         assert_eq!(a.input.text, "one\ntwo", "pasted breaks survive");
         drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("busy".into()))]);
         drive(&mut a, vec![Ev::Paste("x".into())]);
-        assert_eq!(a.input.text, "one\ntwo", "the editor is locked while working");
+        assert_eq!(
+            a.input.text, "one\ntwo",
+            "the editor is locked while working"
+        );
     }
 
     #[test]
     fn empty_enter_and_ctrl_d_on_text_are_gentle() {
         let mut a = App::new();
-        assert_eq!(drive(&mut a, vec![key(KeyCode::Enter, KeyModifiers::NONE)]), vec![Action::None]);
+        assert_eq!(
+            drive(&mut a, vec![key(KeyCode::Enter, KeyModifiers::NONE)]),
+            vec![Action::None]
+        );
         type_str(&mut a, "ab");
         drive(&mut a, vec![key(KeyCode::Left, KeyModifiers::NONE)]);
         drive(&mut a, vec![key(KeyCode::Char('d'), KeyModifiers::CONTROL)]); // deletes forward
@@ -819,38 +846,32 @@ mod tests {
     }
 
     #[test]
-    fn slash_exit_quits_without_submitting_or_recall() {
+    fn removed_exit_command_reaches_the_normal_command_handler() {
         let mut a = App::new();
-        type_str(&mut a, "/exit");
+        type_str(&mut a, " /exit ");
         let acts = drive(&mut a, vec![key(KeyCode::Enter, KeyModifiers::NONE)]);
-        assert_eq!(acts, vec![Action::None], "a command submits no task");
-        assert!(a.quit);
-        assert_eq!(a.input.text, "", "the line clears on the way out");
-        assert!(a.input.history.is_empty(), "commands are not tasks to recall");
-        // surrounded by whitespace it is still the command
-        let mut b = App::new();
-        type_str(&mut b, " /exit ");
-        drive(&mut b, vec![key(KeyCode::Enter, KeyModifiers::NONE)]);
-        assert!(b.quit, "trimmed to the command word");
-        // a task that merely mentions /exit is a task
-        let mut c = App::new();
-        type_str(&mut c, "run /exit in bash");
-        let acts = drive(&mut c, vec![key(KeyCode::Enter, KeyModifiers::NONE)]);
-        assert_eq!(acts, vec![Action::Submit("run /exit in bash".into())]);
-        assert!(!c.quit);
+        assert_eq!(acts, vec![Action::Submit("/exit".into())]);
+        assert!(!a.quit);
     }
 
     // ---- the fold ratchet (Ctrl-O) ----
 
     fn seeded() -> App {
         let mut a = App::new();
-        drive(&mut a, vec![
-            Ev::Msg(Msg::TaskBegin("t".into())),
-            Ev::Msg(Msg::Think("l1\nl2\nl3".into())),
-            Ev::Msg(Msg::ThinkEnd),
-            Ev::Msg(Msg::Tool { name: "bash".into(), summary: "$ ls".into(), output: "a\nb".into() }),
-            Ev::Msg(Msg::TaskEnd),
-        ]);
+        drive(
+            &mut a,
+            vec![
+                Ev::Msg(Msg::TaskBegin("t".into())),
+                Ev::Msg(Msg::Think("l1\nl2\nl3".into())),
+                Ev::Msg(Msg::ThinkEnd),
+                Ev::Msg(Msg::Tool {
+                    name: "Grep".into(),
+                    summary: "foo".into(),
+                    output: "a\nb".into(),
+                }),
+                Ev::Msg(Msg::TaskEnd),
+            ],
+        );
         a
     }
 
@@ -860,15 +881,28 @@ mod tests {
         assert_eq!(a.closed_folds(), 2);
         drive(&mut a, vec![key(KeyCode::Char('o'), KeyModifiers::CONTROL)]);
         assert_eq!(a.mode, Mode::Browse);
-        assert_eq!(a.closed_folds(), 0, "every kind of fold opens: thought and tool");
+        assert_eq!(
+            a.closed_folds(),
+            0,
+            "every kind of fold opens: thought and tool"
+        );
         // back to the REPL — and the ratchet holds
         drive(&mut a, vec![key(KeyCode::Char('o'), KeyModifiers::CONTROL)]);
         assert_eq!(a.mode, Mode::Input);
         assert_eq!(a.closed_folds(), 0, "expanded stays expanded");
         // a new thought arrives folded; Ctrl-O opens only what is closed
-        drive(&mut a, vec![Ev::Msg(Msg::Think("later".into())), Ev::Msg(Msg::ThinkEnd)]);
+        drive(
+            &mut a,
+            vec![Ev::Msg(Msg::Think("later".into())), Ev::Msg(Msg::ThinkEnd)],
+        );
         assert_eq!(a.closed_folds(), 1);
-        drive(&mut a, vec![key(KeyCode::Char('o'), KeyModifiers::CONTROL), key(KeyCode::Char('o'), KeyModifiers::CONTROL)]);
+        drive(
+            &mut a,
+            vec![
+                key(KeyCode::Char('o'), KeyModifiers::CONTROL),
+                key(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            ],
+        );
         assert_eq!(a.closed_folds(), 0);
     }
 
@@ -880,7 +914,11 @@ mod tests {
         drive(&mut a, vec![key(KeyCode::Char('q'), KeyModifiers::NONE)]);
         assert_eq!(a.mode, Mode::Input);
         drive(&mut a, vec![key(KeyCode::PageUp, KeyModifiers::NONE)]);
-        assert_eq!(a.mode, Mode::Browse, "PgUp from the prompt is a shortcut into browse");
+        assert_eq!(
+            a.mode,
+            Mode::Browse,
+            "PgUp from the prompt is a shortcut into browse"
+        );
         drive(&mut a, vec![key(KeyCode::Esc, KeyModifiers::NONE)]);
         assert_eq!(a.mode, Mode::Input);
     }
@@ -912,12 +950,17 @@ mod tests {
         drive(&mut a, vec![Ev::Tick(TICK), Ev::Tick(TICK * 9)]);
         drive(&mut a, vec![Ev::Msg(Msg::ThinkEnd)]);
         match a.rows.last() {
-            Some(Row::Thought(f)) => assert_eq!(f.duration, Some(TICK * 10), "anchored at the first delta"),
+            Some(Row::Thought(f)) => {
+                assert_eq!(f.duration, Some(TICK * 10), "anchored at the first delta")
+            }
             r => panic!("thought folded: {r:?}"),
         }
         // outside a task there is no clock to read — no duration claimed
         let mut b = App::new();
-        drive(&mut b, vec![Ev::Msg(Msg::Think("musing".into())), Ev::Msg(Msg::ThinkEnd)]);
+        drive(
+            &mut b,
+            vec![Ev::Msg(Msg::Think("musing".into())), Ev::Msg(Msg::ThinkEnd)],
+        );
         match b.rows.last() {
             Some(Row::Thought(f)) => assert_eq!(f.duration, None),
             r => panic!("thought folded: {r:?}"),
@@ -927,26 +970,37 @@ mod tests {
     #[test]
     fn streamed_text_lands_lines_and_keeps_partial_live() {
         let mut a = App::new();
-        drive(&mut a, vec![
-            Ev::Msg(Msg::Text("hello\nwor".into())),
-        ]);
+        drive(&mut a, vec![Ev::Msg(Msg::Text("hello\nwor".into()))]);
         assert_eq!(a.rows.len(), 1);
         assert_eq!(a.partial, "wor");
-        drive(&mut a, vec![Ev::Msg(Msg::Text("ld\n".into())), Ev::Msg(Msg::Done)]);
+        drive(
+            &mut a,
+            vec![Ev::Msg(Msg::Text("ld\n".into())), Ev::Msg(Msg::Done)],
+        );
         assert_eq!(a.partial, "");
-        assert!(matches!(a.rows.last(), Some(Row::Line(l)) if l == "world"), "the tail landed");
+        assert!(
+            matches!(a.rows.last(), Some(Row::Line(l)) if l == "world"),
+            "the tail landed"
+        );
     }
 
     #[test]
     fn a_run_ends_with_a_separator_row() {
         let a = seeded();
-        assert!(matches!(a.rows.last(), Some(Row::Sep)), "TaskEnd lands a named separator");
+        assert!(
+            matches!(a.rows.last(), Some(Row::Sep)),
+            "TaskEnd lands a named separator"
+        );
     }
 
     #[test]
     fn usage_folds_into_totals_on_done() {
         let mut a = App::new();
-        let u = Usage { input: 10, output: 5, ..Usage::default() };
+        let u = Usage {
+            input: 10,
+            output: 5,
+            ..Usage::default()
+        };
         drive(&mut a, vec![Ev::Msg(Msg::Usage(u))]);
         assert_eq!(a.status.turn.output, 5);
         drive(&mut a, vec![Ev::Msg(Msg::OutTokens(9))]);
@@ -959,38 +1013,71 @@ mod tests {
     fn a_done_without_a_usage_adds_nothing() {
         let mut a = App::new();
         // the previous request's reading is still on the bar
-        a.status.turn = Usage { input: 10, output: 5, ..Usage::default() };
+        a.status.turn = Usage {
+            input: 10,
+            output: 5,
+            ..Usage::default()
+        };
         drive(&mut a, vec![Ev::Msg(Msg::Done)]);
-        assert_eq!(a.status.total, Usage::default(), "a stray Done folds nothing");
+        assert_eq!(
+            a.status.total,
+            Usage::default(),
+            "a stray Done folds nothing"
+        );
         assert_eq!(a.status.turn.output, 5, "the live reading survives");
     }
 
     #[test]
     fn a_usage_then_a_done_counts_once() {
         let mut a = App::new();
-        let u = Usage { input: 10, output: 5, ..Usage::default() };
+        let u = Usage {
+            input: 10,
+            output: 5,
+            ..Usage::default()
+        };
         drive(&mut a, vec![Ev::Msg(Msg::Usage(u)), Ev::Msg(Msg::Done)]);
         assert_eq!(a.status.total, u, "the reported usage is folded");
-        assert_eq!(a.status.turn, u, "the bar's context reading survives the fold");
+        assert_eq!(
+            a.status.turn, u,
+            "the bar's context reading survives the fold"
+        );
         assert_eq!(a.status.pending, None, "the reading was taken exactly once");
     }
 
     #[test]
     fn two_dones_in_a_row_count_once() {
         let mut a = App::new();
-        let u = Usage { input: 10, output: 5, ..Usage::default() };
-        drive(&mut a, vec![Ev::Msg(Msg::Usage(u)), Ev::Msg(Msg::Done), Ev::Msg(Msg::Done)]);
+        let u = Usage {
+            input: 10,
+            output: 5,
+            ..Usage::default()
+        };
+        drive(
+            &mut a,
+            vec![
+                Ev::Msg(Msg::Usage(u)),
+                Ev::Msg(Msg::Done),
+                Ev::Msg(Msg::Done),
+            ],
+        );
         assert_eq!(a.status.total, u, "not twice");
     }
 
     #[test]
     fn out_tokens_refines_the_pending_reading() {
         let mut a = App::new();
-        let u = Usage { input: 10, output: 0, ..Usage::default() };
+        let u = Usage {
+            input: 10,
+            output: 0,
+            ..Usage::default()
+        };
         drive(&mut a, vec![Ev::Msg(Msg::Usage(u))]);
         drive(&mut a, vec![Ev::Msg(Msg::OutTokens(9))]);
         drive(&mut a, vec![Ev::Msg(Msg::Done)]);
-        assert_eq!(a.status.total.output, 9, "the total carries the refined count");
+        assert_eq!(
+            a.status.total.output, 9,
+            "the total carries the refined count"
+        );
         assert_eq!(a.status.turn.output, 9);
     }
 
@@ -998,270 +1085,36 @@ mod tests {
     fn a_new_run_drops_a_reading_the_last_one_left_open() {
         let mut a = App::new();
         // a request that reported usage and never sent its Done
-        drive(&mut a, vec![Ev::Msg(Msg::Usage(Usage { input: 10, output: 5, ..Usage::default() }))]);
+        drive(
+            &mut a,
+            vec![Ev::Msg(Msg::Usage(Usage {
+                input: 10,
+                output: 5,
+                ..Usage::default()
+            }))],
+        );
         drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("next".into()))]);
         drive(&mut a, vec![Ev::Msg(Msg::Done)]);
-        assert_eq!(a.status.total, Usage::default(), "the stale reading is not folded");
-    }
-
-    #[test]
-    fn a_workers_events_never_touch_the_main_stream() {
-        // a worker's prose, tool call and note reach the TUI wrapped. They
-        // land in the transcript, tagged — but they never touch the main
-        // agent's own stream, and never the session's accounting.
-        let mut a = App::new();
-        drive(&mut a, vec![
-            Ev::Msg(Msg::TaskBegin("count files".into())),
-            Ev::Msg(Msg::Usage(Usage { input: 10, output: 5, ..Usage::default() })),
-            Ev::Msg(Msg::Text("the conversation's answer\n".into())),
-        ]);
-        let total = a.status.total;
-        let pending = a.status.pending;
-        let working = a.working();
-        let partial = a.partial.clone();
-        let id = AgentId::next();
-        drive(&mut a, vec![
-            Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Text("a worker spoke".into())) }),
-            Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Tool {
-                name: "bash".into(), summary: "$ ls".into(), output: "a\n".into() }) }),
-            Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Note {
-                sev: Sev::Err, text: " it failed ".into() }) }),
-            Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Think("reasoning".into())) }),
-            Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::ThinkEnd) }),
-            Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Finished {
-                state: TurnState::Completed, report: "all done".into() }) }),
-        ]);
-        assert_eq!(a.status.total, total, "the session totals do not move");
-        assert_eq!(a.status.pending, pending, "the pending reading is untouched");
-        assert_eq!(a.working(), working, "no task opened and none closed");
-        assert_eq!(a.partial, partial, "the worker's text never reaches the live row");
-        assert!(
-            a.rows.iter().any(|r| matches!(r, Row::Line(l) if l == &format!("[{id}] a worker spoke"))),
-            "the worker's prose lands tagged, when the agent ends: {:?}", a.rows
+        assert_eq!(
+            a.status.total,
+            Usage::default(),
+            "the stale reading is not folded"
         );
     }
-
-    // ---- the background agents --------------------------------------------
-
-    #[test]
-    fn a_workers_tool_call_lands_with_its_tag() {
-        let mut a = App::new();
-        let id = AgentId::next();
-        drive(&mut a, vec![Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Tool {
-            name: "bash".into(), summary: "$ ls".into(), output: "a\nb\n".into(),
-        }) })]);
-        match a.rows.last() {
-            Some(Row::Tool { head, fold }) => {
-                assert_eq!(head, &format!("[{id}] [bash] $ ls"), "the head carries the tag");
-                assert_eq!(fold.body, "a\nb\n", "the tail is the tool's output, unchanged");
-            }
-            r => panic!("the tool call landed a row: {r:?}"),
-        }
-    }
-
-    #[test]
-    fn a_workers_text_lands_when_the_agent_ends() {
-        let mut a = App::new();
-        let id = AgentId::next();
-        drive(&mut a, vec![Ev::Msg(Msg::FromAgent {
-            id, event: Box::new(AgentMsg::Text("the worker's prose\n".into())),
-        })]);
-        assert!(a.rows.is_empty(), "no row while the text streams: {:?}", a.rows);
-        drive(&mut a, vec![Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Finished {
-            state: TurnState::Completed, report: String::new(),
-        }) })]);
-        assert!(
-            a.rows.iter().any(|r| matches!(r, Row::Line(l) if l == &format!("[{id}] the worker's prose"))),
-            "the prose lands tagged, when the agent ends: {:?}", a.rows
-        );
-    }
-
-    #[test]
-    fn a_workers_reasoning_folds_into_a_marker() {
-        let mut a = App::new();
-        let id = AgentId::next();
-        drive(&mut a, vec![
-            Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Started { label: "build".into() }) }),
-            Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Think("step one\nstep two".into())) }),
-            Ev::Tick(TICK * 3),
-            Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::ThinkEnd) }),
-        ]);
-        match a.rows.last() {
-            Some(Row::Thought(f)) => {
-                assert_eq!(f.duration, Some(TICK * 3), "the worker's own clock measures it");
-                assert_eq!(f.tag, Some(format!("[{id}] ")), "the marker carries the tag");
-                assert_eq!(f.n, 1, "and the transcript's number");
-            }
-            r => panic!("the reasoning folded: {r:?}"),
-        }
-    }
-
-    #[test]
-    fn a_workers_note_lands_with_its_tag() {
-        let mut a = App::new();
-        let id = AgentId::next();
-        drive(&mut a, vec![Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Note {
-            sev: Sev::Warn, text: " watch out ".into(),
-        }) })]);
-        match a.rows.last() {
-            Some(Row::Note(Sev::Warn, text)) => {
-                assert_eq!(text, &format!("[{id}]  watch out "), "the tag in front of the note");
-            }
-            r => panic!("the note landed a row: {r:?}"),
-        }
-    }
-
     /// The transcript's rows as plain text, in order — so a test can pin
     /// the *order* the rows land in, not only that they exist.
     fn row_texts(app: &App) -> Vec<String> {
-        app.rows.iter().map(|r| match r {
-            Row::Task(t) => format!("task {t}"),
-            Row::Line(l) => l.clone(),
-            Row::Thought(f) => format!("thought #{}", f.n),
-            Row::Tool { head, .. } => head.clone(),
-            Row::Note(_, t) => t.clone(),
-            Row::Sep => "sep".to_string(),
-        }).collect()
-    }
-
-    #[test]
-    fn a_workers_row_lands_after_the_mains_live_line() {
-        // the transcript reads in the order the screen did: the main's
-        // live line lands before the worker's row — the same order the
-        // main's own note keeps. A worker's row committed ahead of it
-        // would sit above text the human was already reading.
-        let mut a = App::new();
-        let id = AgentId::next();
-        drive(&mut a, vec![
-            Ev::Msg(Msg::TaskBegin("t".into())),
-            Ev::Msg(Msg::Text("the main's half line".into())),
-        ]);
-        drive(&mut a, vec![Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Note {
-            sev: Sev::Warn, text: " watch out ".into(),
-        }) })]);
-        assert_eq!(row_texts(&a), vec![
-            "task t".to_string(),
-            "the main's half line".to_string(),
-            format!("[{id}]  watch out "),
-        ], "the main's live line lands first: {:?}", a.rows);
-        // and the rest of the main's line follows it, as it does when
-        // the main's own note interrupts the same line
-        drive(&mut a, vec![Ev::Msg(Msg::Text(" and more\n".into()))]);
-        assert_eq!(row_texts(&a), vec![
-            "task t".to_string(),
-            "the main's half line".to_string(),
-            format!("[{id}]  watch out "),
-            " and more".to_string(),
-        ], "the main's line resumes after the worker's row: {:?}", a.rows);
-    }
-
-    #[test]
-    fn a_workers_tool_row_lands_after_the_mains_live_line() {
-        // the same rule for the worker's tool row
-        let mut a = App::new();
-        let id = AgentId::next();
-        drive(&mut a, vec![
-            Ev::Msg(Msg::TaskBegin("t".into())),
-            Ev::Msg(Msg::Text("the main's half line".into())),
-        ]);
-        drive(&mut a, vec![Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Tool {
-            name: "bash".into(), summary: "$ ls".into(), output: "a\n".into(),
-        }) })]);
-        assert_eq!(row_texts(&a), vec![
-            "task t".to_string(),
-            "the main's half line".to_string(),
-            format!("[{id}] [bash] $ ls"),
-        ], "the main's live line lands first: {:?}", a.rows);
-    }
-
-    #[test]
-    fn a_finished_worker_lands_after_the_mains_live_line() {
-        // and for the worker's last rows
-        let mut a = App::new();
-        let id = AgentId::next();
-        drive(&mut a, vec![
-            Ev::Msg(Msg::TaskBegin("t".into())),
-            Ev::Msg(Msg::Text("the main's half line".into())),
-        ]);
-        drive(&mut a, vec![
-            Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Started { label: "build".into() }) }),
-            Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Finished {
-                state: TurnState::Completed, report: "all done".into(),
-            }) }),
-        ]);
-        assert_eq!(row_texts(&a), vec![
-            "task t".to_string(),
-            "the main's half line".to_string(),
-            format!("[{id}] ✓ build · 0s · 0 tools"),
-            format!("[{id}] all done"),
-        ], "the main's live line lands first: {:?}", a.rows);
-    }
-
-    #[test]
-    fn a_finished_worker_leaves_its_summary_and_its_report() {
-        let mut a = App::new();
-        let id = AgentId::next();
-        drive(&mut a, vec![
-            Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Started { label: "build".into() }) }),
-            Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Tool {
-                name: "bash".into(), summary: "$ ls".into(), output: "a\n".into(),
-            }) }),
-            Ev::Tick(TICK * 400), // 48s of the worker's own clock
-            Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Finished {
-                state: TurnState::Completed, report: "found three files".into(),
-            }) }),
-        ]);
-        let lines: Vec<String> = a.rows.iter().filter_map(|r| match r {
-            Row::Line(l) => Some(l.clone()),
-            _ => None,
-        }).collect();
-        assert!(
-            lines.contains(&format!("[{id}] ✓ build · 48s · 1 tool")),
-            "the summary carries the label, the elapsed and the tool count: {lines:?}"
-        );
-        assert!(
-            lines.contains(&format!("[{id}] found three files")),
-            "the report's lines follow, tagged: {lines:?}"
-        );
-        assert!(
-            !a.rows.iter().any(|r| matches!(r, Row::Note(..))),
-            "the summary is a line of the transcript, not a note: {:?}", a.rows
-        );
-    }
-
-    #[test]
-    fn a_workers_folds_do_not_renumber_the_mains() {
-        let mut a = App::new();
-        let id = AgentId::next();
-        drive(&mut a, vec![
-            Ev::Msg(Msg::Think("the main's first thought".into())),
-            Ev::Msg(Msg::ThinkEnd),
-            Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Think("the worker's thought".into())) }),
-            Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::ThinkEnd) }),
-            Ev::Msg(Msg::Think("the main's second thought".into())),
-            Ev::Msg(Msg::ThinkEnd),
-        ]);
-        let nums: Vec<usize> = a.rows.iter().filter_map(|r| match r {
-            Row::Thought(f) => Some(f.n),
-            _ => None,
-        }).collect();
-        assert_eq!(nums, vec![1, 2, 3], "one shared sequence: {nums:?}");
-    }
-
-    #[test]
-    fn the_main_agent_is_not_in_the_agent_map() {
-        let mut a = App::new();
-        drive(&mut a, vec![
-            Ev::Msg(Msg::TaskBegin("count files".into())),
-            Ev::Msg(Msg::Text("the answer\n".into())),
-            Ev::Msg(Msg::Think("reasoning".into())),
-            Ev::Msg(Msg::ThinkEnd),
-            Ev::Msg(Msg::Tool { name: "bash".into(), summary: "$ ls".into(), output: "a\n".into() }),
-            Ev::Msg(Msg::Note { sev: Sev::Warn, text: " careful ".into() }),
-            Ev::Msg(Msg::Done),
-            Ev::Msg(Msg::TaskEnd),
-        ]);
-        assert!(a.agents.is_empty(), "the map holds workers only: {:?}", a.agents);
+        app.rows
+            .iter()
+            .map(|r| match r {
+                Row::Task(t) => format!("task {t}"),
+                Row::Line(l) => l.clone(),
+                Row::Thought(f) => format!("thought #{}", f.n),
+                Row::Tool { head, .. } => head.clone(),
+                Row::Note(_, t) => t.clone(),
+                Row::Sep => "sep".to_string(),
+            })
+            .collect()
     }
 
     #[test]
@@ -1269,16 +1122,25 @@ mod tests {
         let mut a = App::new();
         drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("t".into()))]);
         assert_eq!(a.status.pane_floor, 0, "a task starts tight");
-        drive(&mut a, vec![Ev::Msg(Msg::Think("l1\nl2\nl3\nl4\nl5".into()))]);
+        drive(
+            &mut a,
+            vec![Ev::Msg(Msg::Think("l1\nl2\nl3\nl4\nl5".into()))],
+        );
         assert_eq!(a.status.pane_floor, 4, "the head plus the capped tail");
         drive(&mut a, vec![Ev::Msg(Msg::ThinkEnd)]);
         assert_eq!(a.status.pane_floor, 4, "a fold does not lower the floor");
         drive(&mut a, vec![Ev::Msg(Msg::Think("one line".into()))]);
         assert_eq!(a.status.pane_floor, 4, "a smaller block does not either");
         drive(&mut a, vec![Ev::Msg(Msg::Text("partial".into()))]);
-        assert_eq!(a.status.pane_floor, 4, "the partial row fits under the mark");
+        assert_eq!(
+            a.status.pane_floor, 4,
+            "the partial row fits under the mark"
+        );
         drive(&mut a, vec![Ev::Msg(Msg::TaskEnd)]);
-        assert_eq!(a.status.pane_floor, 4, "idle keeps it — the bar keeps its row");
+        assert_eq!(
+            a.status.pane_floor, 4,
+            "idle keeps it — the bar keeps its row"
+        );
         drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("next".into()))]);
         assert_eq!(a.status.pane_floor, 0, "the next task starts tight again");
     }
@@ -1311,32 +1173,6 @@ mod tests {
     }
 
     #[test]
-    fn the_ctrl_c_ladder_gains_a_step_only_with_workers() {
-        // With a worker, the ladder gains a step: cancel the turn, stop
-        // the workers, exit. The middle step exists only when there is
-        // something to stop — the other test pins the ladder without one.
-        let fleet = std::sync::Arc::new(crate::workflow::exec::Fleet::new(
-            crate::workflow::exec::AgentCfg::default(),
-        ));
-        // A worker the fleet holds: the roster is what "there is
-        // something to stop" means, and a spawn registers the worker
-        // there before the coroutine starts.
-        fleet
-            .roster()
-            .register(crate::core::ids::AgentId::next(), crate::cancel::CancelScope::new());
-        let mut a = App::with_fleet(fleet);
-        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("running".into()))]);
-        let acts = drive(&mut a, vec![key(KeyCode::Char('c'), KeyModifiers::CONTROL)]);
-        assert_eq!(acts, vec![Action::Cancel], "the first Ctrl-C cancels the turn");
-        let acts = drive(&mut a, vec![key(KeyCode::Char('c'), KeyModifiers::CONTROL)]);
-        assert_eq!(acts, vec![Action::StopWorkers], "the second stops the workers");
-        assert!(!a.quit, "and does not exit yet");
-        let acts = drive(&mut a, vec![key(KeyCode::Char('c'), KeyModifiers::CONTROL)]);
-        assert_eq!(acts, vec![Action::None]);
-        assert!(a.quit, "the third exits");
-    }
-
-    #[test]
     fn input_is_locked_while_working() {
         let mut a = App::new();
         drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("busy".into()))]);
@@ -1349,35 +1185,49 @@ mod tests {
     // ---- the slash-command menu ----
 
     fn fake_candidates(kind: CompletionKind, prefix: &str) -> Vec<CompletionItem> {
-        // A standalone candidate source for tests: nothing profile- or
-        // hub-specific — a fixed map the test then asserts on.
         match kind {
             CompletionKind::Command => vec![
-                CompletionItem { insert: "exit".into(), label: "/exit".into(), description: "leave".into(), trailing_space: false },
-                CompletionItem { insert: "model".into(), label: "/model".into(), description: "switch profile".into(), trailing_space: true },
-                CompletionItem { insert: "mcp".into(), label: "/mcp".into(), description: "manage servers".into(), trailing_space: true },
+                CompletionItem {
+                    insert: "quit".into(),
+                    label: "/quit".into(),
+                    description: "leave".into(),
+                    trailing_space: false,
+                },
+                CompletionItem {
+                    insert: "model".into(),
+                    label: "/model".into(),
+                    description: "switch model".into(),
+                    trailing_space: true,
+                },
+                CompletionItem {
+                    insert: "help".into(),
+                    label: "/help".into(),
+                    description: "show help".into(),
+                    trailing_space: true,
+                },
             ],
+            CompletionKind::EffortArg => vec![],
             CompletionKind::ModelArg => vec![
-                CompletionItem { insert: "minimax/MiniMax-M3".into(), label: "minimax/MiniMax-M3".into(), description: "default".into(), trailing_space: false },
-                CompletionItem { insert: "zai/glm-5.3-flash".into(), label: "zai/glm-5.3-flash".into(), description: "zai".into(), trailing_space: false },
-            ],
-            CompletionKind::McpSub => vec![
-                CompletionItem { insert: "list".into(), label: "list".into(), description: "list servers".into(), trailing_space: true },
-                CompletionItem { insert: "enable".into(), label: "enable".into(), description: "re-enable".into(), trailing_space: true },
-            ],
-            CompletionKind::McpServer => vec![
-                CompletionItem { insert: "alpha".into(), label: "alpha".into(), description: "first server".into(), trailing_space: false },
-                CompletionItem { insert: "beta".into(), label: "beta".into(), description: "second server".into(), trailing_space: false },
-            ],
-            CompletionKind::AgentsSub => vec![
-                CompletionItem { insert: "stop".into(), label: "stop".into(), description: "stop a worker".into(), trailing_space: true },
-            ],
-            CompletionKind::AgentsId => vec![
-                CompletionItem { insert: "a1".into(), label: "a1".into(), description: "a worker".into(), trailing_space: false },
+                CompletionItem {
+                    insert: "mini-fast".into(),
+                    label: "mini-fast".into(),
+                    description: "default".into(),
+                    trailing_space: false,
+                },
+                CompletionItem {
+                    insert: "large".into(),
+                    label: "large".into(),
+                    description: "large".into(),
+                    trailing_space: false,
+                },
             ],
         }
         .into_iter()
-        .filter(|c| c.insert.starts_with(prefix) || c.label.trim_start_matches('/').starts_with(prefix) || prefix.is_empty())
+        .filter(|c| {
+            c.insert.starts_with(prefix)
+                || c.label.trim_start_matches('/').starts_with(prefix)
+                || prefix.is_empty()
+        })
         .collect()
     }
 
@@ -1385,43 +1235,44 @@ mod tests {
     fn detect_lists_commands_for_empty_or_partial_slash() {
         assert_eq!(detect_completion(""), None);
         assert_eq!(detect_completion("count files"), None);
-        assert_eq!(detect_completion("/"), Some((CompletionKind::Command, String::new())));
-        assert_eq!(detect_completion("/mod"), Some((CompletionKind::Command, "mod".into())));
-        assert_eq!(detect_completion("/model"), Some((CompletionKind::Command, "model".into())));
-        assert_eq!(detect_completion("/xyz"), Some((CompletionKind::Command, "xyz".into())));
+        assert_eq!(
+            detect_completion("/"),
+            Some((CompletionKind::Command, String::new()))
+        );
+        assert_eq!(
+            detect_completion("/mod"),
+            Some((CompletionKind::Command, "mod".into()))
+        );
+        assert_eq!(
+            detect_completion("/model"),
+            Some((CompletionKind::Command, "model".into()))
+        );
+        assert_eq!(
+            detect_completion("/xyz"),
+            Some((CompletionKind::Command, "xyz".into()))
+        );
     }
 
     #[test]
     fn detect_transitions_to_model_arg_on_space() {
-        assert_eq!(detect_completion("/model "), Some((CompletionKind::ModelArg, String::new())));
-        assert_eq!(detect_completion("/model m"), Some((CompletionKind::ModelArg, "m".into())));
-        assert_eq!(detect_completion("/model m "), None, "no completion after the arg + space");
-    }
-
-    #[test]
-    fn detect_walks_through_mcp_levels() {
-        assert_eq!(detect_completion("/mcp "), Some((CompletionKind::McpSub, String::new())));
-        assert_eq!(detect_completion("/mcp e"), Some((CompletionKind::McpSub, "e".into())));
-        assert_eq!(detect_completion("/mcp enable "), Some((CompletionKind::McpServer, String::new())));
-        assert_eq!(detect_completion("/mcp enable a"), Some((CompletionKind::McpServer, "a".into())));
-        assert_eq!(detect_completion("/mcp enable alpha "), None);
-    }
-
-    #[test]
-    fn detect_walks_through_the_agents_levels() {
-        // `/agents st<TAB>` completes to `/agents stop `, and the live
-        // ids complete after it — the `/mcp` precedent, one level down.
-        assert_eq!(detect_completion("/agents"), Some((CompletionKind::Command, "agents".into())));
-        assert_eq!(detect_completion("/agents "), Some((CompletionKind::AgentsSub, String::new())));
-        assert_eq!(detect_completion("/agents st"), Some((CompletionKind::AgentsSub, "st".into())));
-        assert_eq!(detect_completion("/agents stop "), Some((CompletionKind::AgentsId, String::new())));
-        assert_eq!(detect_completion("/agents stop a"), Some((CompletionKind::AgentsId, "a".into())));
-        assert_eq!(detect_completion("/agents stop a1 "), None);
+        assert_eq!(
+            detect_completion("/model "),
+            Some((CompletionKind::ModelArg, String::new()))
+        );
+        assert_eq!(
+            detect_completion("/model m"),
+            Some((CompletionKind::ModelArg, "m".into()))
+        );
+        assert_eq!(
+            detect_completion("/model m "),
+            None,
+            "no completion after the arg + space"
+        );
     }
 
     #[test]
     fn detect_closes_the_menu_after_no_arg_commands() {
-        assert_eq!(detect_completion("/exit "), None);
+        assert_eq!(detect_completion("/quit "), None);
         assert_eq!(detect_completion("/help "), None);
     }
 
@@ -1439,54 +1290,110 @@ mod tests {
     #[test]
     fn set_completion_resets_selection_on_prefix_change() {
         let mut a = App::new();
-        set_completion(&mut a, CompletionKind::Command, "", fake_candidates(CompletionKind::Command, ""));
+        set_completion(
+            &mut a,
+            CompletionKind::Command,
+            "",
+            fake_candidates(CompletionKind::Command, ""),
+        );
         a.completion.as_mut().unwrap().selected = 2;
         // the prefix narrowed: a fresh menu — selection returns to the top
-        set_completion(&mut a, CompletionKind::Command, "mo", fake_candidates(CompletionKind::Command, "mo"));
+        set_completion(
+            &mut a,
+            CompletionKind::Command,
+            "mo",
+            fake_candidates(CompletionKind::Command, "mo"),
+        );
         assert_eq!(a.completion.as_ref().unwrap().selected, 0);
     }
 
     #[test]
     fn set_completion_clamps_selection_when_candidates_shrink() {
         let mut a = App::new();
-        set_completion(&mut a, CompletionKind::Command, "", fake_candidates(CompletionKind::Command, ""));
+        set_completion(
+            &mut a,
+            CompletionKind::Command,
+            "",
+            fake_candidates(CompletionKind::Command, ""),
+        );
         a.completion.as_mut().unwrap().selected = 3; // past the end after filtering
-        set_completion(&mut a, CompletionKind::Command, "mo", fake_candidates(CompletionKind::Command, "mo"));
+        set_completion(
+            &mut a,
+            CompletionKind::Command,
+            "mo",
+            fake_candidates(CompletionKind::Command, "mo"),
+        );
         let c = a.completion.as_ref().unwrap();
-        assert!(c.selected < c.candidates.len(), "selected clamps into the new list");
+        assert!(
+            c.selected < c.candidates.len(),
+            "selected clamps into the new list"
+        );
     }
 
     #[test]
     fn completion_up_and_down_wrap_within_candidates() {
         let mut a = App::new();
-        set_completion(&mut a, CompletionKind::Command, "", fake_candidates(CompletionKind::Command, ""));
+        set_completion(
+            &mut a,
+            CompletionKind::Command,
+            "",
+            fake_candidates(CompletionKind::Command, ""),
+        );
         let c = a.completion.as_mut().unwrap();
         assert_eq!(c.selected, 0);
         completion_up(&mut a);
         let c = a.completion.as_ref().unwrap();
-        assert_eq!(c.selected, c.candidates.len() - 1, "Up from the top wraps to the bottom");
+        assert_eq!(
+            c.selected,
+            c.candidates.len() - 1,
+            "Up from the top wraps to the bottom"
+        );
         completion_down(&mut a);
-        assert_eq!(a.completion.as_ref().unwrap().selected, 0, "Down from the bottom wraps to the top");
+        assert_eq!(
+            a.completion.as_ref().unwrap().selected,
+            0,
+            "Down from the bottom wraps to the top"
+        );
     }
 
     #[test]
     fn apply_completion_replaces_prefix_and_appends_trailing_space() {
         let mut a = App::new();
         type_str(&mut a, "/mod");
-        set_completion(&mut a, CompletionKind::Command, "mod", fake_candidates(CompletionKind::Command, "mod"));
+        set_completion(
+            &mut a,
+            CompletionKind::Command,
+            "mod",
+            fake_candidates(CompletionKind::Command, "mod"),
+        );
         assert!(apply_completion(&mut a));
-        assert_eq!(a.input.text, "/model ", "the prefix is replaced and a space follows");
-        assert_eq!(a.input.cursor, "/model ".len(), "caret sits after the inserted text");
+        assert_eq!(
+            a.input.text, "/model ",
+            "the prefix is replaced and a space follows"
+        );
+        assert_eq!(
+            a.input.cursor,
+            "/model ".len(),
+            "caret sits after the inserted text"
+        );
     }
 
     #[test]
     fn apply_completion_for_arg_does_not_add_trailing_space() {
         let mut a = App::new();
         type_str(&mut a, "/model mini");
-        set_completion(&mut a, CompletionKind::ModelArg, "mini", fake_candidates(CompletionKind::ModelArg, "mini"));
+        set_completion(
+            &mut a,
+            CompletionKind::ModelArg,
+            "mini",
+            fake_candidates(CompletionKind::ModelArg, "mini"),
+        );
         assert!(apply_completion(&mut a));
-        assert_eq!(a.input.text, "/model minimax/MiniMax-M3", "profile key replaces prefix in place");
-        assert_eq!(a.input.cursor, "/model minimax/MiniMax-M3".len());
+        assert_eq!(
+            a.input.text, "/model mini-fast",
+            "model key replaces prefix in place"
+        );
+        assert_eq!(a.input.cursor, "/model mini-fast".len());
     }
 
     #[test]
@@ -1503,21 +1410,38 @@ mod tests {
     fn tab_while_menu_open_applies_the_highlighted_row() {
         let mut a = App::new();
         type_str(&mut a, "/mod");
-        set_completion(&mut a, CompletionKind::Command, "mod", fake_candidates(CompletionKind::Command, "mod"));
+        set_completion(
+            &mut a,
+            CompletionKind::Command,
+            "mod",
+            fake_candidates(CompletionKind::Command, "mod"),
+        );
         let acts = drive(&mut a, vec![key(KeyCode::Tab, KeyModifiers::NONE)]);
         assert_eq!(acts, vec![Action::None]);
-        assert!(a.input.text.starts_with("/model "), "Tab applied the selected row");
+        assert!(
+            a.input.text.starts_with("/model "),
+            "Tab applied the selected row"
+        );
     }
 
     #[test]
     fn arrows_while_menu_open_navigate_instead_of_recalling_history() {
         let mut a = App::new();
         type_str(&mut a, "/");
-        set_completion(&mut a, CompletionKind::Command, "", fake_candidates(CompletionKind::Command, ""));
+        set_completion(
+            &mut a,
+            CompletionKind::Command,
+            "",
+            fake_candidates(CompletionKind::Command, ""),
+        );
         // history is empty; Up/Down would otherwise be no-ops on history too,
         // so instead seed the menu and assert selection moves
         drive(&mut a, vec![key(KeyCode::Down, KeyModifiers::NONE)]);
-        assert_eq!(a.completion.as_ref().unwrap().selected, 1, "Down advanced the highlight");
+        assert_eq!(
+            a.completion.as_ref().unwrap().selected,
+            1,
+            "Down advanced the highlight"
+        );
         drive(&mut a, vec![key(KeyCode::Up, KeyModifiers::NONE)]);
         assert_eq!(a.completion.as_ref().unwrap().selected, 0, "Up went back");
     }
@@ -1526,7 +1450,12 @@ mod tests {
     fn esc_dismisses_the_menu_without_changing_input() {
         let mut a = App::new();
         type_str(&mut a, "/mod");
-        set_completion(&mut a, CompletionKind::Command, "mod", fake_candidates(CompletionKind::Command, "mod"));
+        set_completion(
+            &mut a,
+            CompletionKind::Command,
+            "mod",
+            fake_candidates(CompletionKind::Command, "mod"),
+        );
         drive(&mut a, vec![key(KeyCode::Esc, KeyModifiers::NONE)]);
         assert!(a.completion.is_none());
         assert_eq!(a.input.text, "/mod", "Esc closes the menu, not the input");
@@ -1536,7 +1465,12 @@ mod tests {
     fn submitting_a_command_clears_the_menu() {
         let mut a = App::new();
         type_str(&mut a, "/help");
-        set_completion(&mut a, CompletionKind::Command, "help", fake_candidates(CompletionKind::Command, "help"));
+        set_completion(
+            &mut a,
+            CompletionKind::Command,
+            "help",
+            fake_candidates(CompletionKind::Command, "help"),
+        );
         let acts = drive(&mut a, vec![key(KeyCode::Enter, KeyModifiers::NONE)]);
         assert!(a.completion.is_none(), "the menu closes when Enter fires");
         assert_eq!(acts, vec![Action::Submit("/help".into())]);
@@ -1546,31 +1480,20 @@ mod tests {
     fn working_drops_any_open_menu() {
         let mut a = App::new();
         type_str(&mut a, "/");
-        set_completion(&mut a, CompletionKind::Command, "", fake_candidates(CompletionKind::Command, ""));
+        set_completion(
+            &mut a,
+            CompletionKind::Command,
+            "",
+            fake_candidates(CompletionKind::Command, ""),
+        );
         drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("busy".into()))]);
-        assert!(a.completion.is_none(), "TaskBegin locks the editor and the menu");
+        assert!(
+            a.completion.is_none(),
+            "TaskBegin locks the editor and the menu"
+        );
     }
 
     // ---- the gaps the slice asked for ---------------------------------------
-
-    /// A finished agent's clock stops: the tick that follows its end
-    /// counts for nobody.
-    #[test]
-    fn a_finished_agents_clock_stops() {
-        let mut a = App::new();
-        let id = AgentId::next();
-        drive(&mut a, vec![Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Started {
-            label: "build".into(),
-        }) })]);
-        drive(&mut a, vec![Ev::Tick(TICK * 3)]);
-        assert_eq!(a.agents[&id].elapsed, TICK * 3, "a live agent's clock runs");
-        drive(&mut a, vec![Ev::Msg(Msg::FromAgent { id, event: Box::new(AgentMsg::Finished {
-            state: TurnState::Completed,
-            report: String::new(),
-        }) })]);
-        drive(&mut a, vec![Ev::Tick(TICK * 5)]);
-        assert_eq!(a.agents[&id].elapsed, TICK * 3, "a finished agent's clock stops");
-    }
 
     /// A banner is a line of the transcript, like any other.
     #[test]
@@ -1589,7 +1512,11 @@ mod tests {
         assert_eq!(a.status.turn.output, 9, "the live count moves");
         assert!(a.status.pending.is_none(), "there is no reading to refine");
         drive(&mut a, vec![Ev::Msg(Msg::Done)]);
-        assert_eq!(a.status.total, Usage::default(), "a stray Done folds nothing");
+        assert_eq!(
+            a.status.total,
+            Usage::default(),
+            "a stray Done folds nothing"
+        );
     }
 
     /// A key the terminal reports as anything but a press does nothing at
@@ -1599,12 +1526,15 @@ mod tests {
         let mut a = App::new();
         type_str(&mut a, "draft");
         let before = a.input.text.clone();
-        let acts = drive(&mut a, vec![Ev::Key(KeyEvent {
-            code: KeyCode::Char('x'),
-            modifiers: KeyModifiers::NONE,
-            kind: KeyEventKind::Release,
-            state: KeyEventState::NONE,
-        })]);
+        let acts = drive(
+            &mut a,
+            vec![Ev::Key(KeyEvent {
+                code: KeyCode::Char('x'),
+                modifiers: KeyModifiers::NONE,
+                kind: KeyEventKind::Release,
+                state: KeyEventState::NONE,
+            })],
+        );
         assert_eq!(acts, vec![Action::None]);
         assert_eq!(a.input.text, before, "a released key types nothing");
     }
@@ -1613,7 +1543,6 @@ mod tests {
     /// trailing space is there or an argument followed it.
     #[test]
     fn a_no_arg_command_with_an_argument_offers_nothing() {
-        assert_eq!(detect_completion("/exit now"), None);
         assert_eq!(detect_completion("/quit now"), None);
         assert_eq!(detect_completion("/help now"), None);
     }
@@ -1629,7 +1558,10 @@ mod tests {
     /// menu offers the command until the user means it.
     #[test]
     fn a_command_name_is_completed_before_the_space() {
-        assert_eq!(detect_completion("/mcp"), Some((CompletionKind::Command, "mcp".into())));
+        assert_eq!(
+            detect_completion("/help"),
+            Some((CompletionKind::Command, "help".into()))
+        );
     }
 
     /// An unknown command with a space after it is not a command at all:
@@ -1658,7 +1590,12 @@ mod tests {
     #[test]
     fn an_empty_candidate_list_leaves_the_highlight_at_the_top() {
         let mut a = App::new();
-        set_completion(&mut a, CompletionKind::Command, "", fake_candidates(CompletionKind::Command, ""));
+        set_completion(
+            &mut a,
+            CompletionKind::Command,
+            "",
+            fake_candidates(CompletionKind::Command, ""),
+        );
         a.completion.as_mut().unwrap().selected = 1;
         set_completion(&mut a, CompletionKind::Command, "", vec![]);
         let c = a.completion.as_ref().unwrap();
@@ -1677,7 +1614,11 @@ mod tests {
         set_completion(&mut a, CompletionKind::Command, "", vec![]);
         completion_up(&mut a);
         completion_down(&mut a);
-        assert_eq!(a.completion.as_ref().unwrap().selected, 0, "an empty list has nothing to move");
+        assert_eq!(
+            a.completion.as_ref().unwrap().selected,
+            0,
+            "an empty list has nothing to move"
+        );
     }
 
     /// Applying a completion with no menu open changes nothing and says
@@ -1697,10 +1638,19 @@ mod tests {
     fn back_tab_moves_the_highlight_up_in_the_menu() {
         let mut a = App::new();
         type_str(&mut a, "/");
-        set_completion(&mut a, CompletionKind::Command, "", fake_candidates(CompletionKind::Command, ""));
+        set_completion(
+            &mut a,
+            CompletionKind::Command,
+            "",
+            fake_candidates(CompletionKind::Command, ""),
+        );
         drive(&mut a, vec![key(KeyCode::BackTab, KeyModifiers::NONE)]);
         let c = a.completion.as_ref().unwrap();
-        assert_eq!(c.selected, c.candidates.len() - 1, "BackTab wraps to the bottom");
+        assert_eq!(
+            c.selected,
+            c.candidates.len() - 1,
+            "BackTab wraps to the bottom"
+        );
     }
 
     /// A key neither the menu nor the editor uses is ignored: it types
@@ -1709,7 +1659,12 @@ mod tests {
     fn a_key_the_input_does_not_use_is_ignored() {
         let mut a = App::new();
         type_str(&mut a, "/");
-        set_completion(&mut a, CompletionKind::Command, "", fake_candidates(CompletionKind::Command, ""));
+        set_completion(
+            &mut a,
+            CompletionKind::Command,
+            "",
+            fake_candidates(CompletionKind::Command, ""),
+        );
         let acts = drive(&mut a, vec![key(KeyCode::F(5), KeyModifiers::NONE)]);
         assert_eq!(acts, vec![Action::None]);
         assert_eq!(a.input.text, "/", "the key typed nothing");
@@ -1746,7 +1701,11 @@ mod tests {
         type_str(&mut a, "one\ntwo");
         drive(&mut a, vec![key(KeyCode::Home, KeyModifiers::NONE)]);
         drive(&mut a, vec![key(KeyCode::End, KeyModifiers::NONE)]);
-        assert_eq!(a.input.cursor, "one\ntwo".len(), "End on the last line is the end of the text");
+        assert_eq!(
+            a.input.cursor,
+            "one\ntwo".len(),
+            "End on the last line is the end of the text"
+        );
         // on the first line, End stops before the break
         a.input.cursor = 0;
         drive(&mut a, vec![key(KeyCode::End, KeyModifiers::NONE)]);
@@ -1790,7 +1749,11 @@ mod tests {
         drive(&mut a, vec![key(KeyCode::PageUp, KeyModifiers::NONE)]);
         assert_eq!(a.scroll, Scroll::Up(10), "a page up lifts ten rows");
         drive(&mut a, vec![key(KeyCode::Char('x'), KeyModifiers::NONE)]);
-        assert_eq!(a.scroll, Scroll::Up(10), "a key the overlay does not use scrolls nothing");
+        assert_eq!(
+            a.scroll,
+            Scroll::Up(10),
+            "a key the overlay does not use scrolls nothing"
+        );
     }
 
     /// With no history behind it, the recall keys do nothing.

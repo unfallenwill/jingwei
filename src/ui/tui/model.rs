@@ -3,12 +3,7 @@
 //! (folding, scrolling, editing, the status bar) is a fact about this data
 //! that a test can pin.
 
-use crate::core::ids::AgentId;
-use crate::core::turn::TurnState;
-use crate::ui::{agent_summary, agent_tag, Sev, Usage};
-use crate::workflow::exec::{AgentCfg, Fleet};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use crate::ui::{Sev, Usage};
 use std::time::Duration;
 
 /// The one heartbeat cadence; the task clock accumulates the *measured*
@@ -68,10 +63,6 @@ pub struct Fold {
     /// ticks that elapsed between the first delta and the fold. `None`
     /// when no task was running to keep time.
     pub duration: Option<Duration>,
-    /// The speaker's tag, when the block came from a background agent
-    /// (`[a1] `). `None` for the main agent's folds, and for a tool
-    /// fold — whose *head* carries the tag instead.
-    pub tag: Option<String>,
 }
 
 impl Fold {
@@ -123,7 +114,7 @@ fn floor_boundary(text: &str, i: usize) -> usize {
 /// what fold durations ([`Fold::duration`]) and the live thinking block's
 /// label are measured against — measured time stays in the state, never
 /// read from the wall at render time.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Status {
     /// Mirrors the last `Row::Task` — both are written together, in
     /// `TaskBegin`, and nowhere else.
@@ -157,8 +148,7 @@ pub struct Status {
 #[derive(Clone, Debug, Default)]
 pub struct Info {
     pub model: String,
-    /// The effort tier's label, when `--effort` was given.
-    pub effort: Option<String>,
+    pub effort: &'static str,
     /// `--context-size`; 0 = unknown → no ctx gauge.
     pub context_limit: u64,
 }
@@ -202,7 +192,11 @@ impl Scroll {
 
     /// Lift `n` rows off the bottom; any lift stops following.
     pub fn lift(&self, n: u16) -> Self {
-        Self::Up(self.offset().saturating_add(n as usize).min(u16::MAX as usize) as u16)
+        Self::Up(
+            self.offset()
+                .saturating_add(n as usize)
+                .min(u16::MAX as usize) as u16,
+        )
     }
 
     /// Sink `n` rows toward the bottom; reaching it resumes following.
@@ -212,34 +206,6 @@ impl Scroll {
             n => Self::Up(n as u16),
         }
     }
-}
-
-/// One background agent's live state, as the TUI sees it.
-///
-/// The main agent's own stream is the *live pane*: its buffers live in
-/// [`App::partial`] and [`App::think_buf`], where they have always
-/// lived. A worker's stream is not a pane — it is folded into the
-/// transcript as rows — so it gets a buffer of its own. Two different
-/// jobs, two different buffers; "why is the main not in the map?" is a
-/// fair question and this is the answer.
-#[derive(Clone, Debug, Default)]
-pub struct AgentBuf {
-    /// The label the fleet gave it ("build", "test").
-    pub label: String,
-    /// Where it stands.
-    pub state: TurnState,
-    /// Streamed text, not yet a row. It lands when the agent ends.
-    pub partial: String,
-    /// Reasoning arriving now, folded away when the block closes.
-    pub think: String,
-    /// The clock the open reasoning block is measured against.
-    pub think_start: Option<Duration>,
-    /// How many tools it has called.
-    pub tools: usize,
-    /// How long it has been running.
-    pub elapsed: Duration,
-    /// Its report, once it is done.
-    pub report: String,
 }
 
 /// The application state — the single source of truth the view renders.
@@ -261,33 +227,11 @@ pub struct App {
     pub info: Info,
     /// Ctrl-C was sent to the running agent; a second one exits.
     pub cancel_sent: bool,
-    /// The ladder's middle step was taken: the background agents were
-    /// stopped, and said so. A third Ctrl-C exits.
-    ///
-    /// It is a latch, not a fact about the fleet: the fleet is asked
-    /// whether there is a worker to stop, and this remembers that the
-    /// answer was acted on.
-    pub workers_stopped: bool,
     pub quit: bool,
     /// Where the review overlay looks (see [`Scroll`]). The REPL itself
     /// never scrolls — its transcript lives in the terminal's scrollback.
     pub scroll: Scroll,
-    /// Slash-command menu: when the input line starts with `/`, this
-    /// holds the menu of completions (commands, then `/model` keys, then
-    /// `/mcp` subcommands + server names). `None` while the input is not
-    /// a slash command — and the only state the menu itself owns.
     pub completion: Option<Completion>,
-    /// The session's background agents. The run site clones it into the
-    /// spawned task, so the agent a run starts is registered while it
-    /// runs and gone when it ends — and the fleet's own tools reach the
-    /// same workers through it.
-    pub fleet: Arc<Fleet>,
-    /// The background agents this session has heard from, by id.
-    ///
-    /// The main agent is **not** in it: its own stream is the live
-    /// pane, and a worker's stream is folded into the transcript (see
-    /// [`AgentBuf`]).
-    pub agents: BTreeMap<AgentId, AgentBuf>,
 }
 
 /// One row in the slash-command menu. `insert` is what Tab writes into
@@ -308,16 +252,9 @@ pub struct CompletionItem {
 pub enum CompletionKind {
     /// `/<something>` — the slash-command name itself.
     Command,
-    /// `/model <something>` — a profile key from settings.json.
+    /// `/model <something>` — a model key from settings.json.
     ModelArg,
-    /// `/mcp <something>` — a subcommand name.
-    McpSub,
-    /// `/mcp <sub> <something>` — a server name.
-    McpServer,
-    /// `/agents <something>` — a subcommand name.
-    AgentsSub,
-    /// `/agents stop <something>` — the id of a live worker.
-    AgentsId,
+    EffortArg,
 }
 
 /// The slash-command menu: which completions are on offer, what was
@@ -328,7 +265,7 @@ pub struct Completion {
     pub kind: CompletionKind,
     /// The exact substring of input.text that completion is filtering
     /// on — the last whitespace-separated word (the one the caret is in
-    /// for command/mcp, or the second arg for model/mcp). Replacing this
+    /// for command, or the second arg for model). Replacing this
     /// with the chosen `insert` is the whole effect of Tab.
     pub prefix: String,
     /// All candidates for this kind, after filtering by `prefix`.
@@ -341,19 +278,17 @@ impl Completion {
         // selected defaults to 0 (the top row); if the filtered list is
         // empty, the menu is still drawn but says nothing — so the user
         // sees their typo is unrecognised, not that the menu vanished.
-        Self { kind, prefix: prefix.to_string(), candidates, selected: 0 }
+        Self {
+            kind,
+            prefix: prefix.to_string(),
+            candidates,
+            selected: 0,
+        }
     }
 }
 
 impl App {
     pub fn new() -> Self {
-        Self::with_fleet(Arc::new(Fleet::new(AgentCfg::default())))
-    }
-
-    /// The app, over a fleet the session already owns. The run site and
-    /// the slash commands reach the *same* workers through it — a second
-    /// fleet would be a second record of who is running.
-    pub fn with_fleet(fleet: Arc<Fleet>) -> Self {
         Self {
             mode: Mode::Input,
             rows: vec![],
@@ -361,21 +296,12 @@ impl App {
             think_buf: String::new(),
             think_start: None,
             input: Input::default(),
-            status: Status {
-                task: None,
-                turn: Usage::default(),
-                total: Usage::default(),
-                pending: None,
-                pane_floor: 0,
-            },
+            status: Status::default(),
             info: Info::default(),
             cancel_sent: false,
-            workers_stopped: false,
             quit: false,
             scroll: Scroll::Tail,
             completion: None,
-            fleet,
-            agents: BTreeMap::new(),
         }
     }
 
@@ -388,7 +314,8 @@ impl App {
         self.partial.push_str(t);
         while let Some(i) = self.partial.find('\n') {
             let line: String = self.partial.drain(..=i).collect();
-            self.rows.push(Row::Line(line.trim_end_matches('\n').to_string()));
+            self.rows
+                .push(Row::Line(line.trim_end_matches('\n').to_string()));
         }
         self.raise_floor();
     }
@@ -445,11 +372,19 @@ impl App {
     /// the rows themselves, so it can never drift from what was rendered.
     /// Also the number the *live* reasoning block previews.
     pub fn next_thought_n(&self) -> usize {
-        self.rows.iter().filter(|r| matches!(r, Row::Thought(_))).count() + 1
+        self.rows
+            .iter()
+            .filter(|r| matches!(r, Row::Thought(_)))
+            .count()
+            + 1
     }
 
     fn next_tool_n(&self) -> usize {
-        self.rows.iter().filter(|r| matches!(r, Row::Tool { .. })).count() + 1
+        self.rows
+            .iter()
+            .filter(|r| matches!(r, Row::Tool { .. }))
+            .count()
+            + 1
     }
 
     /// Fold the reasoning accumulated so far into a marker row. Interrupted
@@ -465,7 +400,12 @@ impl App {
             (Some(start), Some(t)) if t.elapsed >= start => Some(t.elapsed - start),
             _ => None,
         };
-        self.rows.push(Row::Thought(Fold { n, body, expanded: false, duration, tag: None }));
+        self.rows.push(Row::Thought(Fold {
+            n,
+            body,
+            expanded: false,
+            duration,
+        }));
     }
 
     /// Fold a tool call's output into a header row plus a tail.
@@ -475,117 +415,13 @@ impl App {
         let n = self.next_tool_n();
         self.rows.push(Row::Tool {
             head,
-            fold: Fold { n, body: output, expanded: false, duration: None, tag: None },
+            fold: Fold {
+                n,
+                body: output,
+                expanded: false,
+                duration: None,
+            },
         });
-    }
-
-    // ---- the background agents --------------------------------------------
-    //
-    // A worker's stream is folded into the transcript, not streamed into
-    // the live pane — so these five helpers are the worker's
-    // counterparts of `push_text` / `push_think` / `fold_thought` /
-    // `fold_tool`. The main's own fold machinery is untouched: the
-    // main's half-typed line stays the main's business.
-    //
-    // One rule the worker's rows share with the main's: a row that
-    // interrupts the main's live line lands *after* it. The main's own
-    // note, thought and tool rows flush the main's partial first
-    // (`fold_thought`, `fold_tool`, the `Msg::Note` arm), so the
-    // transcript reads in the order the screen did; a worker's row is
-    // committed to the same transcript and owes the main the same
-    // courtesy — otherwise a worker's row lands above text the human was
-    // already reading.
-
-    /// A worker's text: buffered, and landed when the agent ends.
-    pub fn push_agent_text(&mut self, id: AgentId, t: &str) {
-        self.agents.entry(id).or_default().partial.push_str(t);
-    }
-
-    /// A worker's reasoning delta. The first delta of a block anchors
-    /// the *worker's* own clock — not the main's task clock: the two
-    /// are different lengths and the number has to mean something.
-    pub fn push_agent_think(&mut self, id: AgentId, t: &str) {
-        let buf = self.agents.entry(id).or_default();
-        if buf.think.is_empty() {
-            buf.think_start = Some(buf.elapsed);
-        }
-        buf.think.push_str(t);
-    }
-
-    /// A worker's reasoning block closed: fold it into a marker row.
-    pub fn fold_agent_thought(&mut self, id: AgentId) {
-        let folded = {
-            let Some(buf) = self.agents.get_mut(&id) else { return };
-            if buf.think.is_empty() {
-                return;
-            }
-            let body = std::mem::take(&mut buf.think);
-            let start = buf.think_start.take();
-            let duration = match (start, buf.elapsed) {
-                (Some(s), e) if e >= s => Some(e - s),
-                _ => None,
-            };
-            (body, duration)
-        };
-        // the main's live line lands before the worker's row — the same
-        // order the main's own fold keeps
-        self.flush_partial();
-        // The numbering is the transcript's, not the agent's: a worker's
-        // fold takes its place in the one shared sequence, so no two
-        // rows of a transcript can both say "thought #1".
-        let n = self.next_thought_n();
-        let tag = agent_tag(id);
-        self.rows.push(Row::Thought(Fold {
-            n,
-            body: folded.0,
-            expanded: false,
-            duration: folded.1,
-            tag: Some(tag),
-        }));
-    }
-
-    /// A worker's tool call: a tagged head and the tool's tail.
-    pub fn fold_agent_tool(&mut self, id: AgentId, name: &str, summary: String, output: String) {
-        // the main's live line lands before the worker's row
-        self.flush_partial();
-        // the worker's open reasoning block closes before its tool row,
-        // exactly as the main's open block closes before the main's
-        self.fold_agent_thought(id);
-        self.agents.entry(id).or_default().tools += 1;
-        let n = self.next_tool_n();
-        let tag = agent_tag(id);
-        self.rows.push(Row::Tool {
-            head: format!("{tag}[{name}] {summary}"),
-            fold: Fold { n, body: output, expanded: false, duration: None, tag: None },
-        });
-    }
-
-    /// A worker ended: land its text, fold its reasoning, note it.
-    pub fn finish_agent(&mut self, id: AgentId, state: TurnState, report: String) {
-        // the main's live line lands before the worker's rows
-        self.flush_partial();
-        let tag = agent_tag(id);
-        let (partial, label, tools, elapsed) = {
-            let buf = self.agents.entry(id).or_default();
-            buf.state = state;
-            buf.report = report;
-            (std::mem::take(&mut buf.partial), buf.label.clone(), buf.tools, buf.elapsed)
-        };
-        // the prose lands, one tagged row per line
-        for line in partial.lines() {
-            self.rows.push(Row::Line(format!("{tag}{line}")));
-        }
-        // the open reasoning block folds
-        self.fold_agent_thought(id);
-        // the completion line — a line of the transcript, like the main
-        // agent's own last line, and not a note
-        self.rows.push(Row::Line(agent_summary(id, state, &label, Some(elapsed), tools)));
-        // the report's lines, read back from the buffer
-        if let Some(buf) = self.agents.get(&id) {
-            for line in buf.report.lines() {
-                self.rows.push(Row::Line(format!("{tag}{line}")));
-            }
-        }
     }
 
     /// Ctrl-O's ratchet: open every fold that is still closed.
@@ -639,10 +475,18 @@ mod tests {
 
     #[test]
     fn caret_floors_to_boundaries_and_heals_forward() {
-        let mut input = Input { text: "精卫".into(), cursor: 0, ..Default::default() };
+        let mut input = Input {
+            text: "精卫".into(),
+            cursor: 0,
+            ..Default::default()
+        };
         // the healing itself: a mid-char byte moves to the next boundary
         assert_eq!(floor_boundary(&input.text, 1), 3);
-        assert_eq!(floor_boundary(&input.text, 99), "精卫".len(), "clamped to the end");
+        assert_eq!(
+            floor_boundary(&input.text, 99),
+            "精卫".len(),
+            "clamped to the end"
+        );
         // a healthy cursor passes through untouched
         input.cursor = 3;
         assert_eq!(input.caret(), 3);
@@ -655,7 +499,10 @@ mod tests {
     #[test]
     fn a_second_thought_delta_keeps_the_clock_the_block_started() {
         let mut a = App::new();
-        a.status.task = Some(Task { text: "t".into(), elapsed: Duration::from_secs(5) });
+        a.status.task = Some(Task {
+            text: "t".into(),
+            elapsed: Duration::from_secs(5),
+        });
         a.push_think("first");
         // the task clock moves on
         a.status.task.as_mut().unwrap().elapsed += Duration::from_secs(4);
@@ -664,7 +511,11 @@ mod tests {
         match a.rows.last() {
             Some(Row::Thought(fold)) => {
                 assert_eq!(fold.body, "first second", "both deltas are in the fold");
-                assert_eq!(fold.duration, Some(Duration::from_secs(4)), "measured from the first delta");
+                assert_eq!(
+                    fold.duration,
+                    Some(Duration::from_secs(4)),
+                    "measured from the first delta"
+                );
             }
             other => panic!("expected a thought row, got {other:?}"),
         }
@@ -680,76 +531,26 @@ mod tests {
         assert_eq!(a.thinking_for(), None, "no task, no clock");
 
         let mut b = App::new();
-        b.status.task = Some(Task { text: "t".into(), elapsed: Duration::from_secs(5) });
+        b.status.task = Some(Task {
+            text: "t".into(),
+            elapsed: Duration::from_secs(5),
+        });
         b.push_think("thinking");
-        assert_eq!(b.thinking_for(), Some(Duration::ZERO), "the block just opened");
+        assert_eq!(
+            b.thinking_for(),
+            Some(Duration::ZERO),
+            "the block just opened"
+        );
         // a new task restarts the clock under the open block
-        b.status.task = Some(Task { text: "next".into(), elapsed: Duration::ZERO });
-        assert_eq!(b.thinking_for(), None, "the new task's clock is behind the block's anchor");
-    }
-
-    /// A worker's reasoning block is measured against the *worker's* own
-    /// clock — and from its first delta, like the main's.
-    #[test]
-    fn a_second_worker_thought_delta_keeps_the_clock_the_block_started() {
-        let mut a = App::new();
-        let id = AgentId::next();
-        a.agents.insert(id, AgentBuf { elapsed: Duration::from_secs(3), ..Default::default() });
-        a.push_agent_think(id, "first");
-        a.agents.get_mut(&id).unwrap().elapsed += Duration::from_secs(4);
-        a.push_agent_think(id, " second");
-        a.fold_agent_thought(id);
-        match a.rows.last() {
-            Some(Row::Thought(fold)) => {
-                assert_eq!(fold.body, "first second", "both deltas are in the fold");
-                assert_eq!(fold.duration, Some(Duration::from_secs(4)), "measured from the first delta");
-                assert_eq!(fold.tag.as_deref(), Some(agent_tag(id).as_str()), "the worker's fold is tagged");
-            }
-            other => panic!("expected a thought row, got {other:?}"),
-        }
-    }
-
-    /// A reasoning block that never got a clock folds without one: the
-    /// worker holds the reasoning, but not the moment the block opened,
-    /// so the fold carries no duration rather than a made-up one.
-    #[test]
-    fn a_worker_thought_with_no_clock_folds_without_a_duration() {
-        let mut a = App::new();
-        let id = AgentId::next();
-        a.agents.insert(id, AgentBuf {
-            think: "reasoning".into(),
-            think_start: None,
-            ..Default::default() });
-        a.fold_agent_thought(id);
-        match a.rows.last() {
-            Some(Row::Thought(fold)) => {
-                assert_eq!(fold.body, "reasoning", "the reasoning still lands");
-                assert_eq!(fold.duration, None, "a block with no clock folds with no duration");
-                assert_eq!(fold.tag.as_deref(), Some(agent_tag(id).as_str()), "the worker's fold is tagged");
-            }
-            other => panic!("expected a thought row, got {other:?}"),
-        }
-    }
-
-    /// A finished worker's report is read back into the transcript, one
-    /// row per line, with the worker's tag in front.
-    #[test]
-    fn the_report_of_a_finished_worker_becomes_rows() {
-        let mut a = App::new();
-        let id = AgentId::next();
-        a.agents.insert(id, AgentBuf { label: "build".into(), ..Default::default() });
-        a.finish_agent(id, TurnState::Completed, "found three files\nand two dirs".into());
-        let texts: Vec<String> = a
-            .rows
-            .iter()
-            .filter_map(|r| match r {
-                Row::Line(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect();
-        let tag = agent_tag(id);
-        assert!(texts.contains(&format!("{tag}found three files")), "{texts:?}");
-        assert!(texts.contains(&format!("{tag}and two dirs")), "{texts:?}");
+        b.status.task = Some(Task {
+            text: "next".into(),
+            elapsed: Duration::ZERO,
+        });
+        assert_eq!(
+            b.thinking_for(),
+            None,
+            "the new task's clock is behind the block's anchor"
+        );
     }
 
     /// The default app is a fresh app: the input mode, no rows, no menu.
@@ -760,6 +561,5 @@ mod tests {
         assert!(a.rows.is_empty(), "no rows yet: {:?}", a.rows);
         assert!(a.completion.is_none(), "no menu yet");
         assert!(!a.quit, "not quitting yet");
-        assert!(a.agents.is_empty(), "no background agents yet");
     }
 }

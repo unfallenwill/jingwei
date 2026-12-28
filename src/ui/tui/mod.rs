@@ -38,55 +38,36 @@ pub mod model;
 pub mod update;
 pub mod view;
 
-use crate::api::VENDORS;
-use crate::config::Config;
-use crate::ui::{error_note, ChannelSink, Msg, Sev, Show as DisplayShow};
-use crate::mcp::Hub;
-use crate::core::ports::ToolRouter;
-use crate::core::session::Convo;
-use crate::config::settings::Settings;
-use crate::workflow::run_task;
-use crate::workflow::exec::Fleet;
+use crate::app::{AppConfig, Conversation};
+use crate::ui::{ChannelSink, Msg, Sev};
 use crate::Error;
-
-fn home_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(std::path::PathBuf::from)
-}
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::style::Print;
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
+use crossterm::style::Print;
 use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
 use crossterm::Command;
 use model::{App, CompletionItem, CompletionKind, Mode};
-use update::{detect_completion, set_completion};
-use ratatui::backend::CrosstermBackend;
 use ratatui::backend::Backend as _;
+use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::{Buffer, Cell, CellDiffOption, CellWidth};
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Text};
 use ratatui::widgets::Widget;
-use std::io::{self, IsTerminal};
 use std::io::Write;
+use std::io::{self};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex as AsyncMutex;
+use update::{detect_completion, set_completion};
 use update::{update as step, Action, Ev};
 
 type Backend = CrosstermBackend<io::Stdout>;
 
-/// The run in flight: its cancel scope and its coroutine. This is
-/// the TUI's *handle* on a run, not the agent itself — the domain
-/// `Agent` lives in `crate::agent`, and this struct is only the
-/// frontend's handle on the task that drives it.
-///
-/// The handle holds the *scope*, not a bare token: the scope is the tree
-/// the run mints its leaf from, so the cancel key stops the run and
-/// everything under it.
 struct RunHandle {
-    scope: crate::cancel::CancelScope,
+    scope: jingwei::CancelToken,
     job: tokio::task::JoinHandle<()>,
 }
 
@@ -94,9 +75,12 @@ impl RunHandle {
     /// Reap the coroutine after it signalled `TaskEnd`. Its panic (dev
     /// builds; release aborts the process) becomes a visible error row
     /// instead of silence.
-    async fn reap(self, sink: &dyn DisplayShow) {
+    async fn reap(self, sink: &ChannelSink) {
         if let Err(e) = self.job.await {
-            sink.show(Msg::Note { sev: Sev::Err, text: format!(" agent task panicked: {e} ") });
+            sink.show(Msg::Note {
+                sev: Sev::Err,
+                text: format!(" agent task panicked: {e} "),
+            });
         }
     }
 }
@@ -227,7 +211,13 @@ impl Stage {
         let screen = h.max(1);
         let height = height.min(screen);
         let top = screen - height;
-        let me = Stage { frame: Vec::new(), top, height, width: w.max(8), screen };
+        let me = Stage {
+            frame: Vec::new(),
+            top,
+            height,
+            width: w.max(8),
+            screen,
+        };
         if cursor_row > top {
             let s = cursor_row - top;
             // before the first frame there is nothing of ours on screen,
@@ -249,7 +239,10 @@ impl Stage {
         self.width = w.max(8);
         self.screen = h.max(1);
         self.height = pane_h.clamp(1, self.screen);
-        self.top = self.screen.saturating_sub(self.height).saturating_sub(count);
+        self.top = self
+            .screen
+            .saturating_sub(self.height)
+            .saturating_sub(count);
     }
 
     /// Grow or shrink the pane. Growth scrolls the screen (old transcript
@@ -325,7 +318,12 @@ impl Stage {
             return Ok(());
         }
         let w = self.width;
-        let area = Rect { x: 0, y: 0, width: w, height: n };
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: n,
+        };
         let mut buf = Buffer::empty(area);
         Text::from(lines.to_vec()).render(area, &mut buf);
         let cells = row_cells(&buf, at);
@@ -420,74 +418,52 @@ fn needs_paint(
     }
     match painted {
         None => true,
-        Some(((pw, ph), p)) => *pw != w || *ph != h || p.lines != next.lines || p.cursor != next.cursor,
+        Some(((pw, ph), p)) => {
+            *pw != w || *ph != h || p.lines != next.lines || p.cursor != next.cursor
+        }
     }
 }
 
-/// What the TUI carries between turns: the model-visible context — which
-/// owns the transcript — and the session file behind it. One lock for
-/// both, so the transcript and the file can never disagree, and so the
-/// spawned agent task can own the pair for the length of a turn.
-struct SessionState {
-    ctx: crate::core::context::Context,
-    convo: Convo,
-}
-
-/// Open the TUI: terminal setup, the event loop, guaranteed restore.
-/// `convo` is the conversation to run on; `hub` is the MCP hub: a clone
-/// the TUI shares with the agent loop, and uses itself for `/mcp`
-/// slash commands while idle. `router` is the tool router every tool
-/// call goes through.
-pub async fn run(cfg: Config, ctx: crate::core::context::Context, convo: Convo, banners: Vec<String>, hub: Hub, router: std::sync::Arc<ToolRouter>, fleet: std::sync::Arc<Fleet>) -> crate::Result<()> {
+pub async fn run(cfg: Arc<AppConfig>, conversation: Conversation) -> crate::Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let sink = ChannelSink::new(tx);
-    sink.show(Msg::Banner(format!(
-        "jingwei — 精卫填海，一石一石 · {}",
-        cfg.identity())));
-    sink.show(Msg::Banner(
-        "type a task · Ctrl-J breaks the line · Ctrl-O unfolds · Ctrl-C interrupts (twice exits) · /exit or Ctrl-D rests".into()));
-    for b in banners {
-        sink.show(Msg::Banner(b));
+    let mut app = App::new();
+    set_model(&mut app, &conversation, &sink);
+    if cfg.persistent() {
+        app.input.history = load_history();
+        app.input.hist_pos = app.input.history.len()
     }
-    // MCP startup notes — same surface the plain REPL shows, so the two
-    // frontends announce servers the same way.
-    for note in hub.notes().await {
-        sink.show(Msg::Banner(note));
-    }
-
-    let mut app = App::with_fleet(fleet);
-    app.input.history = load_history();
-    app.info = model::Info {
-        model: cfg.model.clone(),
-        effort: cfg.effort_label().map(str::to_owned),
-        context_limit: cfg.context_size,
-    };
-
-    let mut cfg = cfg;
-    // The session state: the context (which owns the transcript) and the
-    // file behind it, under one lock. The spawned agent task holds the
-    // lock for the length of a turn — that is what keeps two turns from
-    // interleaving, and what keeps the transcript and the file in step.
-    let session = Arc::new(AsyncMutex::new(SessionState { ctx, convo }));
+    let session = Arc::new(AsyncMutex::new(conversation));
     let mut run: Option<RunHandle> = None;
-    // The MCP hub is shared with the spawned agent task (so MCP tool
-    // calls have a hub to dispatch to) and with the slash dispatcher
-    // (so /mcp can read & operate on the same servers). Cloning a Hub
-    // is cloning an mpsc::Sender — cheap, and the actor task is the
-    // single owner of the real state.
-    let hub = hub;
-
+    sink.show(Msg::Banner(
+        "type a task · Ctrl-J breaks the line · Ctrl-O unfolds · Ctrl-C interrupts (twice exits) · /quit or Ctrl-D exits".into()));
     // Raw mode, bracketed paste, and the kitty keyboard protocol. No
     // alternate screen, no mouse.
     crossterm::terminal::enable_raw_mode().map_err(|e| Error::Msg(format!("raw mode: {e}")))?;
+    struct RestoreTerminal(bool);
+    impl Drop for RestoreTerminal {
+        fn drop(&mut self) {
+            if !self.0 {
+                return;
+            }
+            let _ = crossterm::execute!(
+                io::stdout(),
+                crossterm::terminal::LeaveAlternateScreen,
+                Show,
+                DisableBracketedPaste,
+                PopKeyboardEnhancementFlags
+            );
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+    let mut restore = RestoreTerminal(true);
     crossterm::execute!(
         io::stdout(),
         EnableBracketedPaste,
         PushKeyboardEnhancementFlags(keyboard_flags())
     )
     .map_err(|e| Error::Msg(format!("keyboard protocol: {e}")))?;
-    let mut stage = Stage::new(4)
-        .map_err(|e| Error::Msg(format!("terminal: {e}")))?;
+    let mut stage = Stage::new(4).map_err(|e| Error::Msg(format!("terminal: {e}")))?;
 
     // only now does anything else read stdin
     let mut events = key_channel();
@@ -506,161 +482,172 @@ pub async fn run(cfg: Config, ctx: crate::core::context::Context, convo: Convo, 
     // pane are skipped wholesale — see [`needs_paint`].
     let mut painted: Option<((u16, u16), view::Pane)> = None;
 
-    let mut done = false;
-    while !done {
-        match app.mode {
-            Mode::Input => {
-                if overlay.take().is_some() {
-                    // back on the primary screen: it still holds the pane
-                    // and the whole scrollback, exactly as we left them.
-                    // The mode switch rides the frame's first bytes and
-                    // goes out with the repaint in the same burst (a
-                    // repaint always follows — painted is forgotten), so
-                    // no render catches the screen switched but the pane
-                    // still stale. The overlay left the terminal's cursor
-                    // hidden; the frame's own Show restores it even if
-                    // the pane itself is unchanged.
-                    stage.put(crossterm::terminal::LeaveAlternateScreen);
-                    painted = None;
+    let outcome: crate::Result<()> = async {
+        let mut done = false;
+        while !done {
+            match app.mode {
+                Mode::Input => {
+                    if overlay.take().is_some() {
+                        // back on the primary screen: it still holds the pane
+                        // and the whole scrollback, exactly as we left them.
+                        // The mode switch rides the frame's first bytes and
+                        // goes out with the repaint in the same burst (a
+                        // repaint always follows — painted is forgotten), so
+                        // no render catches the screen switched but the pane
+                        // still stale. The overlay left the terminal's cursor
+                        // hidden; the frame's own Show restores it even if
+                        // the pane itself is unchanged.
+                        stage.put(crossterm::terminal::LeaveAlternateScreen);
+                        painted = None;
+                    }
+                    // The terminal's size, polled each frame (the same fallback
+                    // ratatui's autoresize runs per draw). On a change the screen
+                    // has already reflowed our rows and our pane by its own rules
+                    // — a width change rewraps everything, a height change adds or
+                    // drops rows — so we do not reuse the old geometry: we clear
+                    // and reprint the visible tail at the new width, the pane
+                    // re-anchored to the bottom.
+                    let (sw, sh) =
+                        crossterm::terminal::size().unwrap_or((stage.width, stage.screen));
+                    let w = sw.max(8);
+                    let h = sh.max(1);
+                    let resized = (w, h) != (stage.width, stage.screen);
+                    let p = view::pane(&app, w, h);
+                    let lines = if resized {
+                        // Reprint only what fits, and no more than what was on
+                        // screen before — rows that already rode into the
+                        // scrollback must not be shown a second time.
+                        let was_visible = stage.screen.saturating_sub(stage.height);
+                        let count = was_visible.min(h.saturating_sub(p.lines.len() as u16));
+                        stage.begin_resize(w, h, p.lines.len() as u16, count);
+                        view::transcript_tail(&app, w as usize, count as usize)
+                    } else {
+                        view::flush_lines(&app, w as usize, flushed)
+                    };
+                    let grew = !lines.is_empty();
+                    flushed = app.rows.len();
+                    if needs_paint(grew, painted.as_ref(), w, h, &p) {
+                        // The whole frame is composed first and sent as one
+                        // synchronized burst (see [`Stage::send`]): scrolls,
+                        // transcript rows, and the pane land together, so the
+                        // terminal is never handed the intermediate state —
+                        // a scrolled screen with its freed rows still blank —
+                        // that read as a flash. Cells go out as contiguous
+                        // runs that walk a visible caret across the pane, and
+                        // a growing pane scrolls the screen under it — the
+                        // caret only exists once the rows are in place, so it
+                        // is shown then, where it belongs.
+                        stage.open_frame();
+                        if resized {
+                            // wipe the terminal's own reflow of the old rows
+                            // before reprinting ours over it (the scrollback is
+                            // untouched — only the screen clears)
+                            stage.put(Clear(ClearType::All));
+                        }
+                        stage.flush(&lines)?;
+                        stage.set_height(p.lines.len() as u16)?;
+                        stage.paint(&p.lines)?;
+                        if let Some(c) = p.cursor.as_ref() {
+                            stage.put(Show);
+                            stage.put(MoveTo(c.col.min(w.saturating_sub(1)), stage.top + c.row));
+                        }
+                        stage.send()?;
+                        painted = Some(((w, h), p));
+                    }
                 }
-                // The terminal's size, polled each frame (the same fallback
-                // ratatui's autoresize runs per draw). On a change the screen
-                // has already reflowed our rows and our pane by its own rules
-                // — a width change rewraps everything, a height change adds or
-                // drops rows — so we do not reuse the old geometry: we clear
-                // and reprint the visible tail at the new width, the pane
-                // re-anchored to the bottom.
-                let (sw, sh) = crossterm::terminal::size().unwrap_or((stage.width, stage.screen));
-                let w = sw.max(8);
-                let h = sh.max(1);
-                let resized = (w, h) != (stage.width, stage.screen);
-                let p = view::pane(&app, w, h);
-                let lines = if resized {
-                    // Reprint only what fits, and no more than what was on
-                    // screen before — rows that already rode into the
-                    // scrollback must not be shown a second time.
-                    let was_visible = stage.screen.saturating_sub(stage.height);
-                    let count = was_visible.min(h.saturating_sub(p.lines.len() as u16));
-                    stage.begin_resize(w, h, p.lines.len() as u16, count);
-                    view::transcript_tail(&app, w as usize, count as usize)
-                } else {
-                    view::flush_lines(&app, w as usize, flushed)
-                };
-                let grew = !lines.is_empty();
-                flushed = app.rows.len();
-                if needs_paint(grew, painted.as_ref(), w, h, &p) {
-                    // The whole frame is composed first and sent as one
-                    // synchronized burst (see [`Stage::send`]): scrolls,
-                    // transcript rows, and the pane land together, so the
-                    // terminal is never handed the intermediate state —
-                    // a scrolled screen with its freed rows still blank —
-                    // that read as a flash. Cells go out as contiguous
-                    // runs that walk a visible caret across the pane, and
-                    // a growing pane scrolls the screen under it — the
-                    // caret only exists once the rows are in place, so it
-                    // is shown then, where it belongs.
-                    stage.open_frame();
-                    if resized {
-                        // wipe the terminal's own reflow of the old rows
-                        // before reprinting ours over it (the scrollback is
-                        // untouched — only the screen clears)
-                        stage.put(Clear(ClearType::All));
+                Mode::Browse => {
+                    if overlay.is_none() {
+                        crossterm::execute!(
+                            io::stdout(),
+                            crossterm::terminal::EnterAlternateScreen
+                        )?;
+                        match ratatui::Terminal::new(CrosstermBackend::new(io::stdout())) {
+                            Ok(t) => overlay = Some(t),
+                            Err(e) => {
+                                let _ = crossterm::execute!(
+                                    io::stdout(),
+                                    crossterm::terminal::LeaveAlternateScreen
+                                );
+                                return Err(Error::Msg(format!("terminal: {e}")));
+                            }
+                        }
                     }
-                    stage.flush(&lines)?;
-                    stage.set_height(p.lines.len() as u16)?;
-                    stage.paint(&p.lines)?;
-                    if let Some(c) = p.cursor.as_ref() {
-                        stage.put(Show);
-                        stage.put(MoveTo(c.col.min(w.saturating_sub(1)), stage.top + c.row));
+                    if let Some(t) = overlay.as_mut() {
+                        // the overlay obeys the same one-burst law: ratatui's
+                        // diff flushes on its own, so the brackets go around
+                        // its whole draw — a resize or a first paint rewrites
+                        // the entire screen, the widest tearing window there
+                        // is. The End goes out even when the draw fails: a
+                        // terminal left inside the brackets would present
+                        // nothing at all.
+                        let _ = crossterm::execute!(io::stdout(), BeginSynchronizedUpdate);
+                        let drawn = draw_overlay(t, &app);
+                        let _ = crossterm::execute!(io::stdout(), EndSynchronizedUpdate);
+                        drawn?;
                     }
-                    stage.send()?;
-                    painted = Some(((w, h), p));
                 }
             }
-            Mode::Browse => {
-                if overlay.is_none() {
-                    crossterm::execute!(io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
-                    match ratatui::Terminal::new(CrosstermBackend::new(io::stdout())) {
-                        Ok(t) => overlay = Some(t),
-                        Err(e) => {
-                            let _ = crossterm::execute!(io::stdout(), crossterm::terminal::LeaveAlternateScreen);
-                            return Err(Error::Msg(format!("terminal: {e}")));
+
+            tokio::select! {
+                maybe = events.recv() => {
+                    match maybe {
+                        Some(ev) => match ev {
+                            crossterm::event::Event::Key(k) => {
+                                let action = step(&mut app, Ev::Key(k));
+                                // After every key event the input may have
+                                // crossed a slash-command boundary — sync the
+                                // menu from scratch (cheap when nothing changes).
+                                refresh_completion(&mut app,&cfg);
+                                handle(action,&cfg,&session,&mut run,&sink,&mut app);
+                            }
+                            crossterm::event::Event::Paste(p) => {
+                                let action = step(&mut app, Ev::Paste(p));
+                                refresh_completion(&mut app,&cfg);
+                                handle(action,&cfg,&session,&mut run,&sink,&mut app);
+                            }
+                            // a resize needs no arm of its own: the Input arm
+                            // polls the size every frame and redraws the viewport
+                            // when it changed, so the event just wakes the loop —
+                            // which also covers the resize that happened while
+                            // the overlay held the screen (that one reconciles on
+                            // the iteration that closes the overlay).
+                            _ => {}
+                        },
+                        None => done = true, // stdin gone
+                    }
+                }
+                maybe = rx.recv() => {
+                    // every message goes through update; reaping the run
+                    // is an effect *after* the state transition, not a
+                    // second interpretation path beside it
+                    if let Some(m) = maybe {
+                        let ended = matches!(m, Msg::TaskEnd);
+                        step(&mut app, Ev::Msg(m));
+                        if ended {
+                            if let Some(a) = run.take() {
+                                a.reap(&sink).await;
+                            }
                         }
                     }
                 }
-                if let Some(t) = overlay.as_mut() {
-                    // the overlay obeys the same one-burst law: ratatui's
-                    // diff flushes on its own, so the brackets go around
-                    // its whole draw — a resize or a first paint rewrites
-                    // the entire screen, the widest tearing window there
-                    // is. The End goes out even when the draw fails: a
-                    // terminal left inside the brackets would present
-                    // nothing at all.
-                    let _ = crossterm::execute!(io::stdout(), BeginSynchronizedUpdate);
-                    let drawn = draw_overlay(t, &app);
-                    let _ = crossterm::execute!(io::stdout(), EndSynchronizedUpdate);
-                    drawn?;
+                _ = tick.tick() => {
+                    let now = Instant::now();
+                    step(&mut app, Ev::Tick(now - clock));
+                    clock = now;
                 }
             }
+            done = done || app.quit;
         }
 
-        tokio::select! {
-            maybe = events.recv() => {
-                match maybe {
-                    Some(ev) => match ev {
-                        crossterm::event::Event::Key(k) => {
-                            let action = step(&mut app, Ev::Key(k));
-                            // After every key event the input may have
-                            // crossed a slash-command boundary — sync the
-                            // menu from scratch (cheap when nothing changes).
-                            refresh_completion(&mut app, &hub).await;
-                            apply_outcome(handle(action, &cfg, &session, &mut run, &sink, &hub, &router, &app.fleet), &mut cfg, &mut app, &sink);
-                        }
-                        crossterm::event::Event::Paste(p) => {
-                            let action = step(&mut app, Ev::Paste(p));
-                            refresh_completion(&mut app, &hub).await;
-                            apply_outcome(handle(action, &cfg, &session, &mut run, &sink, &hub, &router, &app.fleet), &mut cfg, &mut app, &sink);
-                        }
-                        // a resize needs no arm of its own: the Input arm
-                        // polls the size every frame and redraws the viewport
-                        // when it changed, so the event just wakes the loop —
-                        // which also covers the resize that happened while
-                        // the overlay held the screen (that one reconciles on
-                        // the iteration that closes the overlay).
-                        _ => {}
-                    },
-                    None => done = true, // stdin gone
-                }
-            }
-            maybe = rx.recv() => {
-                // every message goes through update; reaping the run
-                // is an effect *after* the state transition, not a
-                // second interpretation path beside it
-                if let Some(m) = maybe {
-                    let ended = matches!(m, Msg::TaskEnd);
-                    step(&mut app, Ev::Msg(m));
-                    if ended {
-                        if let Some(a) = run.take() {
-                            a.reap(&sink).await;
-                        }
-                    }
-                }
-            }
-            _ = tick.tick() => {
-                let now = Instant::now();
-                step(&mut app, Ev::Tick(now - clock));
-                clock = now;
-            }
-        }
-        done = done || app.quit;
+        Ok(())
     }
-
+    .await;
     // Restore the terminal no matter how we left the loop. The transcript
     // already lives in the scrollback; the pane's rows are erased and the
     // cursor parks on the first of them for the shell's prompt.
     if let Some(a) = run.take() {
         a.scope.cancel(); // don't leave a coroutine carrying stones behind
-        a.job.abort();
+        a.reap(&sink).await;
     }
     if overlay.take().is_some() {
         let _ = crossterm::execute!(io::stdout(), crossterm::terminal::LeaveAlternateScreen);
@@ -669,10 +656,19 @@ pub async fn run(cfg: Config, ctx: crate::core::context::Context, convo: Convo, 
     // the first of them for the shell's prompt, and the session's modes
     // roll back — a render between the per-row clears used to show the
     // pane dissolving row by row. Raw mode is termios, not escape bytes.
-    let _ = send_frame(&mut io::stdout().lock(), &retire_bytes(stage.top, stage.height));
+    let _ = send_frame(
+        &mut io::stdout().lock(),
+        &retire_bytes(stage.top, stage.height),
+    );
     let _ = crossterm::terminal::disable_raw_mode();
-    save_history(&app.input.history);
-    Ok(())
+    restore.0 = false;
+    if cfg.persistent() {
+        cfg.redact_history(&mut app.input.history);
+        if let Err(e) = save_history(&app.input.history) {
+            eprintln!("warning: history not saved: {e}")
+        }
+    }
+    outcome
 }
 
 /// One overlay frame: the full-screen review view, cursor hidden.
@@ -685,510 +681,182 @@ fn draw_overlay(term: &mut ratatui::Terminal<Backend>, app: &App) -> io::Result<
     Ok(())
 }
 
-/// The outcome of `handle` — what the main loop needs to do next.
-/// `Submit` already starts the agent coroutine inside `handle`, so the
-/// only outcomes that escape are the ones the loop itself must act on:
-/// cancel a running task, switch to a new (cfg, banners), or do
-/// nothing.
-#[derive(Default)]
-#[allow(clippy::large_enum_variant)] // Switch carries a full Config; the
-                                      // other arms are empty. The trade-off is fine:
-                                      // None / Cancel are the common case (zero cost)
-                                      // and Switch is the rare path that pays for it.
-enum HandleOutcome {
-    #[default]
-    None,
-    Cancel,
-    /// Replace cfg / banners with the ones in here. The session file is
-    /// already switched in place by the command that built this (it
-    /// owns the lock), and so is the transcript — a new session starts
-    /// an empty conversation.
-    Switch {
-        cfg: Config,
-        banners: Vec<String>,
-        /// A short status line the loop will show in the transcript so
-        /// the user sees what just happened (model name, protocol).
-        announce: String,
-    },
-}
-
-impl std::fmt::Debug for HandleOutcome {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Config / Convo don't impl Debug — and we don't need them in
-        // test failure messages; the variant tag is enough.
-        match self {
-            HandleOutcome::None => write!(f, "None"),
-            HandleOutcome::Cancel => write!(f, "Cancel"),
-            HandleOutcome::Switch { announce, .. } => write!(f, "Switch {{ announce: {announce:?} }}"),
-        }
-    }
-}
-
-/// Apply the outcome of `handle` to the loop's mutable state. The
-/// switch arm is the one that mutates: the loop's `cfg` is replaced,
-/// the `info` row of the pane is refreshed, and a transcript note
-/// announces what happened. The session file and the transcript were
-/// already switched by the command that built the outcome — it holds
-/// the session lock.
-fn apply_outcome(outcome: HandleOutcome, cfg: &mut Config, app: &mut App, sink: &ChannelSink) {
-    match outcome {
-        HandleOutcome::None | HandleOutcome::Cancel => {}
-        HandleOutcome::Switch { cfg: new_cfg, banners, announce } => {
-            *cfg = new_cfg;
-            app.info = model::Info {
-                model: cfg.model.clone(),
-                effort: cfg.effort_label().map(str::to_owned),
-                context_limit: cfg.context_size,
-            };
-            for b in banners {
-                sink.show(Msg::Banner(b));
-            }
-            sink.show(Msg::Note { sev: Sev::Warn, text: format!(" {announce} ") });
-            // the next frame's `painted` will diff against the new
-            // `app.info` and redraw the pane — no explicit dirty flag.
-        }
-    }
-}
-
-/// Parse a `/`-prefixed input line into a slash command + its args.
-/// A line that is not a slash command returns `None`; the caller falls
-/// through to the normal submit path.
-fn parse_slash(line: &str) -> Option<SlashCmd<'_>> {
-    let line = line.trim();
-    let rest = line.strip_prefix('/')?;
-    let mut it = rest.split_whitespace();
-    let name = it.next()?;
-    Some(SlashCmd { name, args: it.collect() })
-}
-
-#[derive(Debug)]
-struct SlashCmd<'a> {
-    name: &'a str,
-    args: Vec<&'a str>,
-}
-
-/// Dispatch a slash command. The dispatcher is small and grows by
-/// accretion — every new command adds a match arm and nothing else.
-/// Unknown commands surface in the transcript as a `Note` so the user
-/// sees the typo (no silent failure).
-fn dispatch_slash(cmd: SlashCmd<'_>, cfg: &Config, session: &Arc<AsyncMutex<SessionState>>, run: &Option<RunHandle>, sink: &ChannelSink, hub: &Hub, fleet: &Arc<Fleet>) -> HandleOutcome {
-    match cmd.name {
-        "exit" | "quit" => {
-            // the loop owns the quit flag; we just stop the current
-            // run and let the loop see Cancel → drain → exit
-            HandleOutcome::Cancel
-        }
-        "model" => match slash_model(cmd.args, cfg, session, run) {
-            Ok(o) => o,
-            Err(e) => {
-                sink.show(Msg::Note { sev: Sev::Err, text: format!(" {e} ") });
-                HandleOutcome::None
-            }
-        },
-        "mcp" => {
-            // /mcp subcommands are handled inline (cannot block the TUI
-            // event loop on a network round-trip). The handler mirrors
-            // plain::handle_mcp_command exactly so the two frontends
-            // say the same thing for the same input.
-            let hub = hub.clone();
-            let sink = sink.clone();
-            let rest = cmd.args.join(" ");
-            tokio::spawn(async move {
-                crate::ui::plain::handle_mcp_command(&rest, &hub, &sink).await;
-            });
-            HandleOutcome::None
-        }
-        "agents" => {
-            // The human's own surface on the fleet: the workers and
-            // their reports, without going through the model. The same
-            // handler the plain REPL uses, so the two frontends say the
-            // same thing for the same input.
-            let rest = cmd.args.join(" ");
-            if let Some(lines) = crate::agent::cmd::handle(&rest, fleet) {
-                for m in lines {
-                    sink.show(m);
-                }
-            }
-            HandleOutcome::None
-        }
-        "help" => {
-            sink.show(Msg::Note {
-                sev: Sev::Warn,
-                text: " commands: /model [<provider>/<model>] · /mcp [list|enable|disable|reconnect|disconnect <name>] · /agents [stop <id>] · /exit · /help ".into(),
-            });
-            HandleOutcome::None
-        }
-        other => {
-            sink.show(Msg::Note { sev: Sev::Warn, text: format!(" unknown command: /{other} · try /help ") });
-            HandleOutcome::None
-        }
-    }
-}
-
-/// `/model` switches the active profile. The new Config rides back
-/// through `HandleOutcome::Switch`; the loop swaps it in. The session
-/// file and the transcript are switched here, under the session lock:
-/// a new session is a new conversation, so the transcript starts empty.
-/// With no args we surface the current selection and the available
-/// profiles; with one arg we look it up under `<provider>/<model>`.
-fn slash_model(args: Vec<&str>, cfg: &Config, session: &Arc<AsyncMutex<SessionState>>, run: &Option<RunHandle>) -> Result<HandleOutcome, String> {
-    let settings = Settings::load().map_err(|e| e.to_string())?;
-    let current_key = settings
-        .active
-        .clone()
-        .or_else(|| {
-            settings
-                .providers
-                .keys()
-                .next()
-                .cloned()
-        });
-
-    let selected_key = match args.as_slice() {
-        [] => {
-            // list: print every profile and return None so the current
-            // active stays — picking a row happens on the next /model call.
-            // (A TUI picker is a future affordance; today the list is text.)
-            let mut lines = String::from("/model — providers:");
-            for (k, p) in &settings.providers {
-                let mark = if Some(k) == current_key.as_ref() { " *" } else { "  " };
-                let base = p.base_url.as_deref().unwrap_or("(vendor default)");
-                lines.push_str(&format!("\n  {mark}{k}  proto={}  base={base}", p.protocol));
-            }
-            return Err(lines); // re-uses Err as "show this in the transcript"
-        }
-        [one] => one.to_string(),
-        _ => return Err("/model takes at most one argument: <provider>/<model>".into()),
+fn set_model(app: &mut App, session: &Conversation, sink: &ChannelSink) {
+    app.info = model::Info {
+        model: session.name(),
+        effort: session.effort(),
+        context_limit: session.context_size(),
     };
-    let profile = settings.providers.get(&selected_key)
-        .ok_or_else(|| {
-            let known: Vec<&str> = settings.providers.keys().map(String::as_str).collect();
-            format!(
-                "no profile named '{selected_key}' (known: {})",
-                known.join(", ")
-            )
-        })?;
-    if Some(&selected_key) == current_key.as_ref() {
-        return Err(format!("already on {selected_key}"));
-    }
-
-    // Build the new Config from the chosen profile. We start from the
-    // vendor defaults (which base_url / model / protocol to use), then
-    // overlay what the profile pins. Args/env were already resolved
-    // into `cfg`, so we keep its effort / max_tokens / context_size /
-    // streaming / cache / thinking — the *behaviour* knobs survive a
-    // profile switch unchanged.
-    let mut new_cfg = cfg.clone();
-    new_cfg.protocol = protocol_of(&profile.protocol)
-        .ok_or_else(|| format!("unknown protocol '{}'", profile.protocol))?;
-    new_cfg.api_key = profile.api_key.clone();
-    new_cfg.base_url = profile
-        .base_url
-        .clone()
-        .or_else(|| new_cfg.protocol.default_base().map(str::to_owned))
-        .ok_or_else(|| format!("profile '{selected_key}' has no base_url and the vendor does not default one"))?;
-    // model id — derive from the profile key (the part after the slash)
-    let model_id = selected_key.split_once('/').map(|(_, m)| m.to_string())
-        .ok_or_else(|| format!("profile key '{selected_key}' is not '<provider>/<model>'"))?;
-    new_cfg.model = model_id;
-
-    // Close the current session: persist one last time so the transcript
-    // is on disk before the file behind it is replaced.
-    //
-    // A running turn refuses the switch outright: the turn owns the
-    // session lock, and a switch that cleared the transcript under it
-    // would leave the model answering a conversation it never saw.
-    if run.is_some() {
-        return Err("cannot switch profile while an agent turn is running — wait for it to finish (or /exit)".into());
-    }
-    let mut st = match session.try_lock() {
-        Ok(g) => g,
-        Err(_) => return Err("cannot switch profile while an agent turn is running — wait for it to finish (or /exit)".into()),
-    };
-    {
-        let SessionState { ctx, convo } = &mut *st;
-        if let Err(e) = convo.persist(ctx.history()) {
-            return Err(format!("could not close current session: {e}"));
-        }
-    }
-
-    // Persist the new active. Loading+rewriting preserves any unknown
-    // future fields; if settings.json doesn't exist yet we create the
-    // bare structure.
-    let mut next_settings = settings;
-    next_settings.active = Some(selected_key.clone());
-    next_settings.save().map_err(|e| format!("save settings.json: {e}"))?;
-
-    // Open a fresh session under the new identity. The session module's
-    // `Session::new` is a fresh file under the project subdirectory;
-    // the previous file stays on disk under its own id.
-    let prov = crate::core::session::Provenance {
-        model: new_cfg.model.clone(),
-        protocol: new_cfg.protocol_label().into(),
-        base_url: new_cfg.base_url.clone(),
-    };
-    let new_session = crate::core::session::Session::new(&prov, crate::config::HISTORY_FORMAT);
-    let announce = format!(
-        "switched to {} (new session {})",
-        selected_key,
-        new_session.id()
-    );
-    let banner = match new_session.path() {
-        Some(p) => format!("session {} · {}", new_session.id(), p.display()),
-        None => format!("session {} · no home directory: this conversation stays in memory", new_session.id()),
-    };
-    let new_convo = crate::core::session::Convo::persistent(new_session);
-    // The switch, under the lock we still hold: the new file starts an
-    // empty conversation — the old transcript belongs to the old
-    // session, and a new model's context must not inherit it.
-    {
-        let SessionState { ctx, convo } = &mut *st;
-        ctx.clear_history();
-        *convo = new_convo;
-    }
-    drop(st);
-    Ok(HandleOutcome::Switch { cfg: new_cfg, banners: vec![banner], announce })
+    app.status = Default::default();
+    sink.show(Msg::Banner(session.banner()));
 }
 
-/// Translate a protocol name string into the `Protocol` enum, falling
-/// through VENDORS so adding a vendor lands here without a touch.
-fn protocol_of(name: &str) -> Option<crate::api::Protocol> {
-    VENDORS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, p)| *p)
-}
-
-/// Perform an update's side effect. `Submit` is fully consumed inside
-/// (the agent coroutine is spawned) and yields no outcome — the loop
-/// keeps its current cfg and session. Slash commands on the input line
-/// resolve here too: dispatching `/model` returns `Switch` with the
-/// newly-built Config.
-fn handle(action: Action, cfg: &Config, session: &Arc<AsyncMutex<SessionState>>,
-          run: &mut Option<RunHandle>, sink: &ChannelSink, hub: &Hub, router: &Arc<ToolRouter>,
-          fleet: &Arc<Fleet>) -> HandleOutcome {
-    match action {
-        Action::None => HandleOutcome::None,
-        Action::Cancel => {
+fn handle(
+    action: Action,
+    cfg: &AppConfig,
+    session: &Arc<AsyncMutex<Conversation>>,
+    run: &mut Option<RunHandle>,
+    sink: &ChannelSink,
+    app: &mut App,
+) {
+    let Action::Submit(line) = action else {
+        if matches!(action, Action::Cancel) {
             if let Some(a) = run {
-                a.scope.cancel();
+                a.scope.cancel()
             }
-            HandleOutcome::Cancel
         }
-        Action::StopWorkers => {
-            // The ladder's middle step: the background agents are
-            // stopped, and the human is told how many there were. The
-            // workers hang under the run's scope, so the first Ctrl-C
-            // already told them to stop — this makes the stop immediate
-            // and says what happened.
-            let n = fleet.stop_all();
-            sink.show(Msg::Note {
-                sev: Sev::Warn,
-                text: if n == 0 {
-                    " no background agents to stop ".into()
-                } else {
-                    format!(" stopped {n} background agent{} ", if n == 1 { "" } else { "s" })
-                },
-            });
-            HandleOutcome::None
-        }
-        Action::Submit(line) => {
-            // Slash commands share the input line with regular tasks —
-            // they never reach the agent. Dispatch first, and only fall
-            // through to a real submit when the line is just a task.
-            if let Some(cmd) = parse_slash(&line) {
-                return dispatch_slash(cmd, cfg, session, run, sink, hub, fleet);
-            }
-            // A second Submit must not orphan the first run: the run
-            // slot is filled here, synchronously — the spawn and the
-            // assignment sit next to each other with no await between
-            // them, so a Submit that arrives while the first is in
-            // flight finds the slot occupied and refuses. Two
-            // coroutines racing the session lock would push into the
-            // same transcript and tear the file.
-            if run.is_some() {
-                sink.show(Msg::Note {
-                    sev: Sev::Warn,
-                    text: " a task is already running — wait for it to finish or Ctrl-C to cancel ".into(),
-                });
-                return HandleOutcome::None;
-            }
-            let cfg = cfg.clone();
-            let session = session.clone();
-            let router = router.clone();
-            let scope = crate::cancel::CancelScope::new();
-            let run_scope = scope.clone();
-            let sink = sink.clone(); // one for the spawned task, one for the shell
-            let fleet = fleet.clone(); // the session's background agents
-            let job = tokio::spawn(async move {
-                // The session lock is held for the whole turn: the
-                // transcript the model sees and the file it lands in are
-                // one thing, and a second turn must not interleave with
-                // this one.
-                let mut st = session.lock().await;
-                let SessionState { ctx, convo } = &mut *st;
-                // The sink the run shows through, and the one every
-                // worker under it shows through: one sink, shared.
-                let sink: Arc<dyn crate::ui::Show> = Arc::new(sink);
-                // The run boundary: the job does not spell the sequence
-                // out — it hands the task to the run, which owns the
-                // begin, the saves, the end, and the note a failure
-                // earns (inside the run's bracket, where it belongs).
-                let _ = run_task(&line, &cfg, ctx, convo, &router, &run_scope, &fleet, &sink, &error_note).await;
-            });
-            *run = Some(RunHandle { scope, job });
-            HandleOutcome::None
-        }
-    }
-}
-
-/// Should the REPL open the TUI? A terminal on stdout is the only gate.
-pub fn wanted() -> bool {
-    io::stdout().is_terminal()
-}
-
-/// Re-derive the slash-command menu from the current input text, with
-/// fresh candidates from the hub (server names) and settings (profile
-/// keys). Called after every key event the run loop processes.
-async fn refresh_completion(app: &mut App, hub: &Hub) {
-    let Some((kind, prefix)) = detect_completion(&app.input.text) else {
-        if app.completion.is_some() { app.completion = None; }
         return;
     };
-    let candidates = collect_candidates(kind, &prefix, hub, &app.fleet).await;
-    set_completion(app, kind, &prefix, candidates);
+    if run.is_some() {
+        sink.show(Msg::Note {
+            sev: Sev::Warn,
+            text: "Task in progress".into(),
+        });
+        return;
+    }
+    const HELP: &str = concat!(
+        "/model [provider/model] · /effort [level|default] · ",
+        "changes start a new session · /help · /quit"
+    );
+    if let Some(rest) = line.strip_prefix('/') {
+        let mut words = rest.split_whitespace();
+        match words.next() {
+            Some("help") => sink.show(Msg::Banner(HELP.into())),
+            Some("quit") => app.quit = true,
+            Some(cmd @ ("model" | "effort")) => {
+                let mut current = session.try_lock().expect("idle session");
+                let name = current.name();
+                let arg = words.next();
+                if words.next().is_some() {
+                    sink.show(Msg::Note {
+                        sev: Sev::Err,
+                        text: "expected one argument".into(),
+                    });
+                    return;
+                }
+                let Some(arg) = arg else {
+                    let list = if cmd == "model" {
+                        cfg.models()
+                            .map(|m| if m == name { format!("* {m}") } else { m })
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    } else {
+                        format!(
+                            "current {} · available {} · default",
+                            current.effort(),
+                            cfg.levels(&name).join(", ")
+                        )
+                    };
+                    sink.show(Msg::Banner(list));
+                    return;
+                };
+                let (model, effort) = if cmd == "model" {
+                    (arg, None)
+                } else {
+                    (name.as_str(), Some(arg))
+                };
+                match cfg.switch(&mut current, model, effort) {
+                    Ok(true) => set_model(app, &current, sink),
+                    Ok(false) => sink.show(Msg::Banner(current.label())),
+                    Err(e) => sink.show(Msg::Note {
+                        sev: Sev::Err,
+                        text: e.to_string(),
+                    }),
+                }
+            }
+            _ => sink.show(Msg::Note {
+                sev: Sev::Warn,
+                text: "Unknown command. Try /help".into(),
+            }),
+        }
+        return;
+    }
+    let scope = jingwei::CancelToken::new();
+    let cancel = scope.clone();
+    let sink = sink.clone();
+    let session = session.clone();
+    step(app, Ev::Msg(Msg::TaskBegin(line.clone())));
+    let job = tokio::spawn(async move {
+        let result = session
+            .lock()
+            .await
+            .run(&line, "tui", &cancel, &|m| sink.show(m))
+            .await;
+        if let Err(e) = result {
+            sink.show(Msg::Note {
+                sev: if matches!(e, Error::Interrupted) {
+                    Sev::Warn
+                } else {
+                    Sev::Err
+                },
+                text: e.to_string(),
+            })
+        }
+        sink.show(Msg::TaskEnd);
+    });
+    *run = Some(RunHandle { scope, job });
 }
 
-/// Fetch the candidate list for `kind`, filtered by `prefix`. The
-/// hard-coded lists (commands, `/mcp` subcommands) come back at once;
-/// settings and the hub are awaited only for the kinds that need them.
-async fn collect_candidates(
-    kind: CompletionKind,
-    prefix: &str,
-    hub: &Hub,
-    fleet: &Fleet,
-) -> Vec<CompletionItem> {
-    let prefix_lc = prefix.to_lowercase();
-    let starts = |s: &str| s.to_lowercase().starts_with(&prefix_lc);
-    match kind {
-        CompletionKind::Command => vec![
-            item("exit",   "/exit",   "leave the session"),
-            item("quit",   "/quit",   "leave the session"),
-            item("model",  "/model",  "switch profile (bare lists, <key> switches)"),
-            item("mcp",    "/mcp",    "manage MCP servers — list | enable | disable | reconnect | disconnect"),
-            item("agents", "/agents", "the background agents — bare lists, stop <id> stops one"),
-            item("help",   "/help",   "show this menu"),
-        ].into_iter().filter(|c| prefix.is_empty() || starts(&c.insert)).collect(),
-        CompletionKind::McpSub => vec![
-            item("list",       "list",       "list servers + their states"),
-            item("enable",     "enable",     "re-enable a disabled server"),
-            item("disable",    "disable",    "take a server offline, keep its config"),
-            item("reconnect",  "reconnect",  "close + reopen the connection"),
-            item("disconnect", "disconnect", "disconnect a server (errors if not connected)"),
-        ].into_iter().filter(|c| prefix.is_empty() || starts(&c.insert)).collect(),
-        CompletionKind::ModelArg => {
-            let Ok(settings) = Settings::load() else { return vec![] };
-            settings.providers.keys()
-                .filter(|k| prefix.is_empty() || starts(k))
-                .map(|k| CompletionItem {
-                    insert: k.clone(),
-                    label: k.clone(),
-                    description: "switch to this profile".into(),
-                    trailing_space: false,
-                })
-                .collect()
-        }
-        CompletionKind::McpServer => {
-            let servers = hub.list().await;
-            servers.into_iter().map(|s| s.name)
-                .filter(|n| prefix.is_empty() || starts(n))
-                .map(|n| CompletionItem {
-                    insert: n.clone(),
-                    label: n.clone(),
-                    description: "MCP server".into(),
-                    trailing_space: false,
-                })
-                .collect()
-        }
-        CompletionKind::AgentsSub => vec![
-            item("stop", "stop", "stop a background agent"),
-        ].into_iter().filter(|c| prefix.is_empty() || starts(&c.insert)).collect(),
-        CompletionKind::AgentsId => fleet.live_ids().into_iter()
-            .map(|id| id.to_string())
-            .filter(|n| prefix.is_empty() || starts(n))
-            .map(|n| CompletionItem {
-                insert: n.clone(),
-                label: n,
-                description: "a background agent".into(),
-                trailing_space: false,
+fn refresh_completion(app: &mut App, cfg: &AppConfig) {
+    let Some((kind, prefix)) = detect_completion(&app.input.text) else {
+        app.completion = None;
+        return;
+    };
+    let candidates = match kind {
+        CompletionKind::Command => ["quit", "help", "model", "effort"]
+            .into_iter()
+            .filter(|s| s.starts_with(&prefix))
+            .map(|s| CompletionItem {
+                insert: s.into(),
+                label: format!("/{s}"),
+                description: match s {
+                    "model" => "switch model",
+                    "effort" => "change effort (new session)",
+                    "help" => "show help",
+                    _ => "leave session",
+                }
+                .into(),
+                trailing_space: matches!(s, "model" | "effort"),
             })
             .collect(),
-    }
+        CompletionKind::ModelArg | CompletionKind::EffortArg => {
+            let items: Vec<String> = if kind == CompletionKind::ModelArg {
+                cfg.models().collect()
+            } else {
+                cfg.levels(&app.info.model)
+                    .into_iter()
+                    .chain(["default"])
+                    .map(String::from)
+                    .collect()
+            };
+            items
+                .into_iter()
+                .filter(|s| s.starts_with(&prefix))
+                .map(|s| CompletionItem {
+                    label: s.clone(),
+                    insert: s,
+                    description: String::new(),
+                    trailing_space: false,
+                })
+                .collect()
+        }
+    };
+    set_completion(app, kind, &prefix, candidates)
 }
-
-fn item(insert: &str, label: &str, description: &str) -> CompletionItem {
-    // Commands end a word — Tab appends a space and the menu then offers
-    // what comes next (subcommands, server tags). Profile keys and
-    // server names are the whole argument — Tab just lands the caret.
-    let trailing_space = matches!(insert, "exit" | "quit" | "help" | "model" | "mcp"
-                                       | "agents" | "stop"
-                                       | "list" | "enable" | "disable" | "reconnect" | "disconnect");
-    CompletionItem {
-        insert: insert.into(),
-        label: label.into(),
-        description: description.into(),
-        trailing_space,
-    }
-}
-
 fn load_history() -> Vec<String> {
-    home_dir()
-        .map(|d| d.join(".jingwei_history"))
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(unescape).collect())
+    crate::app::home()
+        .and_then(|dir| std::fs::read(dir.join("history.json")).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }
 
-fn save_history(history: &[String]) {
-    if let Some(dir) = home_dir() {
-        let body = history.iter().map(|s| escape(s)).collect::<Vec<_>>().join("\n");
-        let _ = std::fs::write(dir.join(".jingwei_history"), body + "\n");
+fn save_history(history: &[String]) -> io::Result<()> {
+    if let Some(dir) = crate::app::home() {
+        let tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer(&tmp, history)?;
+        tmp.persist(dir.join("history.json"))?;
     }
-}
-
-/// One history entry per physical line, so the file stays greppable and
-/// diffable. Backslashes and newlines are escaped — the same scheme the
-/// old rustyline frontend wrote — which buys two things at once: a
-/// multi-line task survives a restart as one recallable entry, and a
-/// `~/.jingwei_history` from before the TUI rewrite loads as it was saved.
-fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-fn unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars();
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match it.next() {
-            Some('\\') => out.push('\\'),
-            Some('n') => out.push('\n'),
-            Some(c) => {
-                out.push('\\');
-                out.push(c);
-            }
-            None => out.push('\\'),
-        }
-    }
-    out
+    Ok(())
 }
 
 /// Terminal events on their own thread: crossterm's blocking `read()` is a
@@ -1214,6 +882,57 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 
+    #[test]
+    fn effort_completion_and_switch_use_current_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../settings.example.json")).unwrap();
+        v["providers"]["main"]["models"]["YOUR_MODEL"]["thinking_level_map"] =
+            serde_json::json!({"low":null,"max":"high"});
+        std::fs::write(&path, v.to_string()).unwrap();
+        let cfg = AppConfig {
+            settings: jingwei::Settings::load(&path).unwrap(),
+            root: tmp.path().into(),
+            directory: None,
+        };
+        let m = cfg
+            .settings
+            .resolve(&cfg.settings.default_model, None)
+            .unwrap();
+        let current = cfg.open(&m, None).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = ChannelSink::new(tx);
+        let mut app = App::new();
+        set_model(&mut app, &current, &sink);
+        let session = Arc::new(AsyncMutex::new(current));
+        app.input.text = "/effort ".into();
+        refresh_completion(&mut app, &cfg);
+        let choices = app
+            .completion
+            .unwrap()
+            .candidates
+            .into_iter()
+            .map(|c| c.insert)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            choices,
+            ["off", "minimal", "medium", "high", "max", "default"]
+        );
+        app.completion = None;
+        for (cmd, expected) in [("low", "high"), ("max", "max"), ("default", "high")] {
+            handle(
+                Action::Submit(format!("/effort {cmd}")),
+                &cfg,
+                &session,
+                &mut None,
+                &sink,
+                &mut app,
+            );
+            assert_eq!(app.info.effort, expected);
+        }
+    }
+
     /// The text an input method commits has to arrive as plain UTF-8.
     /// The kitty protocol's "report all keys as escape codes" would
     /// carry it in a field crossterm drops — so a Chinese input method
@@ -1236,7 +955,10 @@ mod tests {
         // shell's own output always has.
         let b = scroll_bytes(3);
         assert_eq!(b, "\r\n\r\n\r\n");
-        assert!(!b.contains('\x1b'), "no escape sequences in the scroll primitive");
+        assert!(
+            !b.contains('\x1b'),
+            "no escape sequences in the scroll primitive"
+        );
     }
 
     /// A sink that records the wire: every write, and every flush. Each
@@ -1267,13 +989,24 @@ mod tests {
         // and the rows showed the pane displaced over blank rows: a flash
         let mut w = Wire::default();
         send_frame(&mut w, b"").unwrap();
-        assert_eq!((w.writes.len(), w.flushes), (0, 0), "an empty frame never touches the wire");
+        assert_eq!(
+            (w.writes.len(), w.flushes),
+            (0, 0),
+            "an empty frame never touches the wire"
+        );
 
         let mut w = Wire::default();
         send_frame(&mut w, b"\x1b[?25l\r\nrows").unwrap();
         let flat = w.writes.concat();
-        assert_eq!(flat, b"\x1b[?2026h\x1b[?25l\r\nrows\x1b[?2026l".to_vec(), "begin, body, end — in order");
-        assert_eq!(w.flushes, 1, "one flush per frame, the one render opportunity it offers");
+        assert_eq!(
+            flat,
+            b"\x1b[?2026h\x1b[?25l\r\nrows\x1b[?2026l".to_vec(),
+            "begin, body, end — in order"
+        );
+        assert_eq!(
+            w.flushes, 1,
+            "one flush per frame, the one render opportunity it offers"
+        );
     }
 
     #[test]
@@ -1281,41 +1014,24 @@ mod tests {
         // the exit used to clear the pane with one execute! per row — a
         // render between them showed the pane dissolving row by row
         let s = String::from_utf8(retire_bytes(20, 4)).unwrap();
-        assert_eq!(s.matches("\x1b[K").count(), 4, "one erase per pane row: {s:?}");
+        assert_eq!(
+            s.matches("\x1b[K").count(),
+            4,
+            "one erase per pane row: {s:?}"
+        );
         // rows clear top-down …
-        let rows: Vec<usize> =
-            ["\x1b[21;1H", "\x1b[22;1H", "\x1b[23;1H", "\x1b[24;1H"].iter().map(|m| s.find(m).expect("a move per row")).collect();
+        let rows: Vec<usize> = ["\x1b[21;1H", "\x1b[22;1H", "\x1b[23;1H", "\x1b[24;1H"]
+            .iter()
+            .map(|m| s.find(m).expect("a move per row"))
+            .collect();
         assert!(rows.windows(2).all(|w| w[0] < w[1]), "top-down: {s:?}");
         // … then the caret parks on the pane's first row for the shell's
         // prompt, and the session's modes roll back in the same burst
-        assert!(s.ends_with("\x1b[21;1H\x1b[?25h\x1b[?2004l\x1b[<1u"), "caret parks, modes roll back: {s:?}");
+        assert!(
+            s.ends_with("\x1b[21;1H\x1b[?25h\x1b[?2004l\x1b[<1u"),
+            "caret parks, modes roll back: {s:?}"
+        );
     }
-
-    #[test]
-    fn history_round_trips_one_line_per_entry() {
-        let entries = vec![
-            "count *.rs".to_string(),
-            "replace \\d+ with [0-9]".to_string(), // backslashes doubled, restored on load
-            "one\ntwo\nthree".to_string(),          // multi-line stays one entry
-            "C:\\path\\to\\file".to_string(),
-            "trailing backslash \\".to_string(),
-        ];
-        let body = entries.iter().map(|e| escape(e)).collect::<Vec<_>>().join("\n") + "\n";
-        assert!(body.lines().count() == entries.len(), "each entry is one physical line");
-        let loaded: Vec<String> = body.lines().filter(|l| !l.trim().is_empty()).map(unescape).collect();
-        assert_eq!(loaded, entries);
-    }
-
-    #[test]
-    fn history_reads_the_rustyline_era_format() {
-        // a file written by the old rustyline frontend: escaped backslashes
-        // (linenoise scheme), never multi-line
-        let old = "rename \\\\d to \\\\w and grep \\\\bword";
-        assert_eq!(unescape(old), "rename \\d to \\w and grep \\bword");
-        // a lone backslash at line's end survives
-        assert_eq!(unescape("tail \\"), "tail \\");
-    }
-
 
     /// A fake terminal with the two behaviors the paint path depends on:
     /// printing a glyph advances the cursor by its width, and the backend
@@ -1344,7 +1060,12 @@ mod tests {
     }
 
     fn render_buf(lines: &[Line<'static>], w: u16) -> Buffer {
-        let area = Rect { x: 0, y: 0, width: w, height: lines.len() as u16 };
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: lines.len() as u16,
+        };
         let mut buf = Buffer::empty(area);
         Text::from(lines.to_vec()).render(area, &mut buf);
         buf
@@ -1357,36 +1078,57 @@ mod tests {
         // no cell is written into the right half a wide glyph covers: the
         // stream jumps 0,2,4,6 over the CJK, then runs one per column
         let xs: Vec<u16> = cells.iter().map(|(x, _, _)| *x).collect();
-        assert_eq!(&xs[..8], &[0, 2, 4, 6, 8, 9, 10, 11], "trailing halves skipped: {xs:?}");
+        assert_eq!(
+            &xs[..8],
+            &[0, 2, 4, 6, 8, 9, 10, 11],
+            "trailing halves skipped: {xs:?}"
+        );
         let row = &replay(&cells, 40, 1)[0];
-        assert_eq!(row.as_str(), format!("精精卫卫填填海海 abc{}", " ".repeat(28)), "no gaps between CJK: {row:?}");
+        assert_eq!(
+            row.as_str(),
+            format!("精精卫卫填填海海 abc{}", " ".repeat(28)),
+            "no gaps between CJK: {row:?}"
+        );
     }
 
     #[test]
     fn pane_input_row_cjk_ends_where_the_caret_sits() {
         let mut a = App::new();
         for ch in "精卫 fill".chars() {
-            step(&mut a, Ev::Key(KeyEvent {
-                code: KeyCode::Char(ch),
-                modifiers: KeyModifiers::NONE,
-                kind: KeyEventKind::Press,
-                state: KeyEventState::NONE,
-            }));
+            step(
+                &mut a,
+                Ev::Key(KeyEvent {
+                    code: KeyCode::Char(ch),
+                    modifiers: KeyModifiers::NONE,
+                    kind: KeyEventKind::Press,
+                    state: KeyEventState::NONE,
+                }),
+            );
         }
         let p = view::pane(&a, 40, 24);
         let caret = p.cursor.expect("caret in input mode");
         let buf = render_buf(&p.lines, 40);
         let rows = replay(&row_cells(&buf, 0), 40, buf.area.height);
         let input = &rows[1]; // rule, input, rule, bar
-        // the draft starts immediately after the prompt prefix; the test
-        // helper duplicates wide chars back into chars so 精卫 (4 display
-        // cols) lands as 4 chars. caret.col is in display columns, so the
-        // draft's display width is `caret.col - prompt_w`.
+                              // the draft starts immediately after the prompt prefix; the test
+                              // helper duplicates wide chars back into chars so 精卫 (4 display
+                              // cols) lands as 4 chars. caret.col is in display columns, so the
+                              // draft's display width is `caret.col - prompt_w`.
         let prefix = format!("{}{}", crate::ui::PROMPT_HEAD, crate::ui::PROMPT_GUTTER);
         let after = input.strip_prefix(&prefix).expect("prompt prefix");
-        let draft: String = after.chars().take((caret.col as usize).saturating_sub(crate::ui::prompt_w())).collect();
-        assert_eq!(draft, "精精卫卫 fill", "the draft renders compact under the prompt: {input:?}");
-        assert_eq!(input.chars().nth(caret.col as usize), Some(' '), "the column the caret sits on is free");
+        let draft: String = after
+            .chars()
+            .take((caret.col as usize).saturating_sub(crate::ui::prompt_w()))
+            .collect();
+        assert_eq!(
+            draft, "精精卫卫 fill",
+            "the draft renders compact under the prompt: {input:?}"
+        );
+        assert_eq!(
+            input.chars().nth(caret.col as usize),
+            Some(' '),
+            "the column the caret sits on is free"
+        );
     }
 
     fn press(c: char) -> Ev {
@@ -1425,20 +1167,44 @@ mod tests {
         assert!(needs_paint(false, None, 80, 24, &view::pane(&a, 80, 24)));
         let painted = ((80u16, 24u16), view::pane(&a, 80, 24));
         // a resize, even one that renders identical rows
-        assert!(needs_paint(false, Some(&painted), 60, 24, &view::pane(&a, 60, 24)));
+        assert!(needs_paint(
+            false,
+            Some(&painted),
+            60,
+            24,
+            &view::pane(&a, 60, 24)
+        ));
         // the caret moves: typing changes the pane
         step(&mut a, press('x'));
-        assert!(needs_paint(false, Some(&painted), 80, 24, &view::pane(&a, 80, 24)));
+        assert!(needs_paint(
+            false,
+            Some(&painted),
+            80,
+            24,
+            &view::pane(&a, 80, 24)
+        ));
         // rows landed for the scrollback
         step(&mut a, Ev::Msg(Msg::Text("row\n".into())));
-        assert!(needs_paint(true, Some(&painted), 80, 24, &view::pane(&a, 80, 24)));
+        assert!(needs_paint(
+            true,
+            Some(&painted),
+            80,
+            24,
+            &view::pane(&a, 80, 24)
+        ));
         // the live thinking block's clock: a tick moves its "· 1s" label,
         // so the pane still repaints while reasoning streams
         step(&mut a, Ev::Msg(Msg::TaskBegin("t".into())));
         step(&mut a, Ev::Msg(Msg::Think("reasoning".into())));
         let thinking = ((80u16, 24u16), view::pane(&a, 80, 24));
         step(&mut a, Ev::Tick(model::TICK * 9));
-        assert!(needs_paint(false, Some(&thinking), 80, 24, &view::pane(&a, 80, 24)));
+        assert!(needs_paint(
+            false,
+            Some(&thinking),
+            80,
+            24,
+            &view::pane(&a, 80, 24)
+        ));
     }
 
     // ---- the scroll-and-paint plan: pure, and pinned -----------------------
@@ -1461,7 +1227,10 @@ mod tests {
             for i in 0..count {
                 let y = at as usize + i;
                 assert!(y < screen as usize, "paint off-screen: row {y} of {screen}");
-                assert!(grid[y][0].is_none(), "row {y} painted over surviving content — a scroll is missing");
+                assert!(
+                    grid[y][0].is_none(),
+                    "row {y} painted over surviving content — a scroll is missing"
+                );
                 grid[y][0] = Some(next_line);
                 next_line += 1;
             }
@@ -1478,7 +1247,10 @@ mod tests {
         assert_eq!(plan[0], (0, 5, 6), "no scroll, painted in place");
         let (grid, pane_top) = run_plan(&plan, 24);
         assert_eq!(pane_top, 11, "pane moves below the new rows");
-        assert_eq!(grid[5..11], (0..6).map(|i| vec![Some(i)]).collect::<Vec<_>>());
+        assert_eq!(
+            grid[5..11],
+            (0..6).map(|i| vec![Some(i)]).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -1487,15 +1259,28 @@ mod tests {
         // order, the pane stays on-screen, and the lines that remain
         // visible are the freshest ones
         let plan = flush_plan(20, 4, 24, 100);
-        assert!(plan.iter().any(|&(s, _, _)| s > 0), "overflow scrolled: {plan:?}");
+        assert!(
+            plan.iter().any(|&(s, _, _)| s > 0),
+            "overflow scrolled: {plan:?}"
+        );
         let (grid, pane_top) = run_plan(&plan, 24);
-        assert!(pane_top + 4 <= 24, "pane ends on-screen: pane_top {pane_top}");
+        assert!(
+            pane_top + 4 <= 24,
+            "pane ends on-screen: pane_top {pane_top}"
+        );
         let visible: Vec<usize> = grid.iter().flatten().flatten().copied().collect();
         // 100 lines went through; the screen keeps the freshest ones above
         // the pane — exactly the rows the pane did not take
         assert_eq!(visible.len(), pane_top as usize);
-        assert_eq!(visible, (100 - pane_top as usize..100).collect::<Vec<_>>(), "the freshest lines stay visible");
-        assert!(grid[pane_top as usize..].iter().all(|c| c[0].is_none()), "the pane's rows are clear");
+        assert_eq!(
+            visible,
+            (100 - pane_top as usize..100).collect::<Vec<_>>(),
+            "the freshest lines stay visible"
+        );
+        assert!(
+            grid[pane_top as usize..].iter().all(|c| c[0].is_none()),
+            "the pane's rows are clear"
+        );
     }
 
     #[test]
@@ -1504,7 +1289,10 @@ mod tests {
         // up enough to stay visible
         let plan = flush_plan(19, 4, 24, 3);
         let (_, pane_top) = run_plan(&plan, 24);
-        assert!(pane_top + 4 <= 24, "pane ends on-screen: pane_top {pane_top}");
+        assert!(
+            pane_top + 4 <= 24,
+            "pane ends on-screen: pane_top {pane_top}"
+        );
     }
 
     #[test]
@@ -1525,10 +1313,17 @@ mod tests {
                     let top = screen - pane_h - count;
                     let plan = flush_plan(top, pane_h, screen, count as usize);
                     let scrolled: u16 = plan.iter().map(|(s, _, _)| *s).sum();
-                    assert_eq!(scrolled, 0, "screen={screen} pane={pane_h} count={count}: {plan:?}");
+                    assert_eq!(
+                        scrolled, 0,
+                        "screen={screen} pane={pane_h} count={count}: {plan:?}"
+                    );
                     // and the pane's top after the reprint is where we anchored it
                     let end = plan.last().map(|(_, at, c)| at + *c as u16).unwrap_or(top);
-                    assert_eq!(end, screen - pane_h, "screen={screen} pane={pane_h} count={count}");
+                    assert_eq!(
+                        end,
+                        screen - pane_h,
+                        "screen={screen} pane={pane_h} count={count}"
+                    );
                 }
             }
         }
@@ -1540,7 +1335,13 @@ mod tests {
     /// real terminal — impossible under cargo test, so the geometry that
     /// drives every method is set by hand.
     fn fake_stage(top: u16, height: u16, width: u16, screen: u16) -> Stage {
-        Stage { frame: Vec::new(), top, height, width, screen }
+        Stage {
+            frame: Vec::new(),
+            top,
+            height,
+            width,
+            screen,
+        }
     }
 
     #[test]
@@ -1627,7 +1428,10 @@ mod tests {
         s.scroll(3).unwrap();
         let body = String::from_utf8(s.frame.clone()).unwrap();
         assert_eq!(body, "\x1b[24;1H\r\n\r\n\r\n");
-        assert!(!body.contains('\x1b') || body.contains("\x1b[24;1H"), "only the move cursor — no CSI S");
+        assert!(
+            !body.contains('\x1b') || body.contains("\x1b[24;1H"),
+            "only the move cursor — no CSI S"
+        );
     }
 
     #[test]
@@ -1646,8 +1450,11 @@ mod tests {
         // the pane sits below the new rows, with no scroll
         assert_eq!(s.top, 17);
         // no scroll bytes — flush_plan emitted NO line feeds
-        assert!(!String::from_utf8_lossy(&s.frame).contains('\r'),
-            "no scroll bytes on the wire: {:?}", s.frame);
+        assert!(
+            !String::from_utf8_lossy(&s.frame).contains('\r'),
+            "no scroll bytes on the wire: {:?}",
+            s.frame
+        );
         // the rows landed in order, in place
         let body = String::from_utf8_lossy(&s.frame);
         let hello_at = body.find("hello").expect("hello painted");
@@ -1672,19 +1479,30 @@ mod tests {
         let mut cursor = 0usize;
         for i in 0..30 {
             let token = format!("r{i:02}");
-            let at = body[cursor..].find(&token)
-                .unwrap_or_else(|| panic!("line {i} (r{i:02}) not found after cursor {cursor}: {body:?}"));
+            let at = body[cursor..].find(&token).unwrap_or_else(|| {
+                panic!("line {i} (r{i:02}) not found after cursor {cursor}: {body:?}")
+            });
             cursor += at + token.len();
             // the same row must NOT appear again after this point
-            assert!(body[cursor..].find(&token).is_none(),
-                "line {i} (r{i:02}) appears twice: {body:?}");
+            assert!(
+                body[cursor..].find(&token).is_none(),
+                "line {i} (r{i:02}) appears twice: {body:?}"
+            );
         }
         // pane still fits on screen
-        assert!(s.top + s.height <= 24, "pane top {} + height {} > 24", s.top, s.height);
+        assert!(
+            s.top + s.height <= 24,
+            "pane top {} + height {} > 24",
+            s.top,
+            s.height
+        );
         // at least one scroll step happened — the screen would have
         // overflowed without one
         let scroll_count = body.matches("\r\n").count();
-        assert!(scroll_count > 0, "screen overflow produced zero scrolls: {body:?}");
+        assert!(
+            scroll_count > 0,
+            "screen overflow produced zero scrolls: {body:?}"
+        );
     }
 
     #[test]
@@ -1753,198 +1571,65 @@ mod tests {
         // the bug this pins: a frame that paints *nothing* of its own (no
         // transcript rows) but had a previous frame still repaints because
         // transcript rows landed; a tick that doesn't grow never repaints
-        let p = view::Pane { lines: vec![Line::from("a")], cursor: None };
+        let p = view::Pane {
+            lines: vec![Line::from("a")],
+            cursor: None,
+        };
         let painted = ((80u16, 24u16), p.clone());
-        assert!(needs_paint(true, Some(&painted), 80, 24, &p), "grew → paint");
-        assert!(!needs_paint(false, Some(&painted), 80, 24, &p), "no grow, no change → skip");
+        assert!(
+            needs_paint(true, Some(&painted), 80, 24, &p),
+            "grew → paint"
+        );
+        assert!(
+            !needs_paint(false, Some(&painted), 80, 24, &p),
+            "no grow, no change → skip"
+        );
     }
 
     #[test]
     fn needs_paint_first_frame_without_history_paints() {
-        let p = view::Pane { lines: vec![], cursor: None };
-        assert!(needs_paint(false, None, 80, 24, &p), "no prior paint → paint");
+        let p = view::Pane {
+            lines: vec![],
+            cursor: None,
+        };
+        assert!(
+            needs_paint(false, None, 80, 24, &p),
+            "no prior paint → paint"
+        );
     }
 
     #[test]
     fn needs_paint_resize_paints_even_when_pane_lines_match() {
-        let p = view::Pane { lines: vec![Line::from("a")], cursor: None };
+        let p = view::Pane {
+            lines: vec![Line::from("a")],
+            cursor: None,
+        };
         let painted = ((80u16, 24u16), p.clone());
-        assert!(needs_paint(false, Some(&painted), 60, 24, &p), "width changed → paint");
-        assert!(needs_paint(false, Some(&painted), 80, 30, &p), "height changed → paint");
+        assert!(
+            needs_paint(false, Some(&painted), 60, 24, &p),
+            "width changed → paint"
+        );
+        assert!(
+            needs_paint(false, Some(&painted), 80, 30, &p),
+            "height changed → paint"
+        );
     }
 
     #[test]
     fn needs_paint_cursor_move_paints() {
-        let a = view::Pane { lines: vec![Line::from("a")], cursor: Some(view::Cursor { row: 1, col: 5 }) };
-        let b = view::Pane { lines: vec![Line::from("a")], cursor: Some(view::Cursor { row: 1, col: 6 }) };
+        let a = view::Pane {
+            lines: vec![Line::from("a")],
+            cursor: Some(view::Cursor { row: 1, col: 5 }),
+        };
+        let b = view::Pane {
+            lines: vec![Line::from("a")],
+            cursor: Some(view::Cursor { row: 1, col: 6 }),
+        };
         let painted = ((80u16, 24u16), a.clone());
-        assert!(needs_paint(false, Some(&painted), 80, 24, &b), "cursor moved → paint");
-    }
-
-    // ---- handle: the action dispatcher ----
-    /// The handle/dispatch tests' config: the same fields every time,
-    /// aimed at an unreachable host — only tests that care spell a
-    /// different `base_url`.
-    fn tcfg(base: &str) -> Config {
-        Config {
-            api_key: "k".into(), base_url: base.into(), model: "m".into(),
-            protocol: crate::api::Protocol::MINIMAX, cache: crate::api::CacheMode::Auto,
-            thinking: crate::api::Thinking::Preserve, effort: None,
-            max_tokens: 1024, context_size: 1_000_000, max_turns: 60, streaming: true,
-            max_agents: crate::config::DEFAULT_MAX_AGENTS,
-            agent_wait_ms: crate::config::DEFAULT_AGENT_WAIT_MS,
-        }
-    }
-
-    /// The tool router the TUI hands to the agent: the four built-ins and
-    /// the hub's servers, in that order.
-    fn router(hub: &crate::mcp::Hub) -> Arc<ToolRouter> {
-        Arc::new(ToolRouter::new(vec![
-            Box::new(crate::tools::Builtins),
-            Box::new(hub.clone()),
-        ]))
-    }
-
-    /// The session's background agents: a fresh fleet, with the default
-    /// bounds.
-    fn fleet() -> Arc<Fleet> {
-        Arc::new(Fleet::new(crate::workflow::exec::AgentCfg::default()))
-    }
-
-    /// A session state with one seeded message — the transcript the
-    /// agent loop extends, next to the file it lands in.
-    fn session_state() -> Arc<AsyncMutex<SessionState>> {
-        let mut ctx = crate::test_util::ctx();
-        ctx.push(crate::core::ir::Message::User("seed".into()));
-        Arc::new(AsyncMutex::new(SessionState { ctx, convo: Convo::ephemeral() }))
-    }
-
-    /// A handle that lets a test inspect the run that was spawned.
-    fn run_handle(action: Action) -> (ChannelSink, Option<RunHandle>) {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let sink = ChannelSink::new(tx);
-        let cfg = tcfg("http://127.0.0.1:1");
-        let session = session_state();
-        let mut run: Option<RunHandle> = None;
-        let hub = crate::mcp::Hub::empty();
-        let router = router(&hub);
-        handle(action, &cfg, &session, &mut run, &sink, &hub, &router, &fleet());
-        (sink, run)
-    }
-
-    #[tokio::test]
-    async fn handle_none_is_a_no_op() {
-        let (_sink, run) = run_handle(Action::None);
-        assert!(run.is_none(), "no run spawned on None");
-    }
-
-    #[tokio::test]
-    async fn handle_cancel_with_no_run_does_not_panic() {
-        // the test of `if let Some(a) = run` — absent run is a silent
-        // no-op (the action runs against a now-empty run slot)
-        let (_sink, run) = run_handle(Action::Cancel);
-        assert!(run.is_none());
-    }
-
-    #[tokio::test]
-    async fn the_stop_workers_action_says_how_many_were_stopped() {
-        // The ladder's middle step, from the other end: the action
-        // stops the workers the fleet holds and says how many.
-        let fleet = fleet();
-        fleet
-            .roster()
-            .register(crate::core::ids::AgentId::next(), crate::cancel::CancelScope::new());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let sink = ChannelSink::new(tx);
-        let cfg = tcfg("http://127.0.0.1:1");
-        let session = session_state();
-        let mut run: Option<RunHandle> = None;
-        let hub = crate::mcp::Hub::empty();
-        let router = router(&hub);
-        let outcome = handle(Action::StopWorkers, &cfg, &session, &mut run, &sink, &hub, &router, &fleet);
-        assert!(matches!(outcome, HandleOutcome::None));
-        let m = rx.try_recv().expect("the note was shown");
         assert!(
-            matches!(&m, Msg::Note { text, .. } if text.contains("stopped 1 background agent")),
-            "got: {m:?}"
+            needs_paint(false, Some(&painted), 80, 24, &b),
+            "cursor moved → paint"
         );
-    }
-
-    #[tokio::test]
-    async fn handle_submit_starts_a_run_and_emits_task_begin() {
-        // a Submit fills the run slot and, once the job gets going, lands
-        // a TaskBegin in the sink. The spawned task races an unreachable
-        // host, so we cancel it before returning — what we assert here is
-        // the *start* of the action, not its end
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let sink = ChannelSink::new(tx);
-        let cfg = tcfg("http://127.0.0.1:1");
-        let session = session_state();
-        let mut run: Option<RunHandle> = None;
-        let hub = crate::mcp::Hub::empty();
-        let router = router(&hub);
-        // tokio::test gives us the runtime; handle does its own tokio::spawn.
-        handle(Action::Submit("hello world".into()), &cfg, &session, &mut run, &sink, &hub, &router, &fleet());
-        assert!(run.is_some(), "submit sets the run slot");
-        // a task begin landed in the sink. The begin comes from the run
-        // the job spawned, so we wait for it rather than assume it is
-        // already there.
-        let got = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-            .await
-            .expect("TaskBegin emitted by submit")
-            .expect("the sink is alive");
-        assert!(matches!(got, Msg::TaskBegin(ref t) if t == "hello world"));
-        // tidy up: cancel the running coroutine before the test ends
-        if let Some(a) = run {
-            a.scope.cancel();
-            a.job.abort();
-        }
-    }
-
-    // ---- RunHandle::reap: panic becomes a visible note --------------------
-
-    #[tokio::test]
-    async fn handle_submit_refuses_when_a_run_is_already_running() {
-        // the narrow race window: a first Submit spawned a run; a
-        // second Submit arriving before the first run's TaskBegin comes
-        // back to the state must not orphan the first one. The first
-        // run slot is preserved, the second Submit emits a warning
-        // and returns None.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let sink = ChannelSink::new(tx);
-        let cfg = tcfg("http://127.0.0.1:1");
-        let session = session_state();
-        // a pre-existing run slot, as if the first Submit had already
-        // run and the spawned coroutine were still in flight
-        let mut run: Option<RunHandle>;
-        let first_scope = crate::cancel::CancelScope::new();
-        let hub = crate::mcp::Hub::empty();
-        let router = router(&hub);
-        // tokio::test wraps us in a runtime; spawn the pre-existing run
-        // slot inside this scope so its JoinHandle has a home.
-        let first_job = tokio::spawn(async {});
-        run = Some(RunHandle { scope: first_scope.clone(), job: first_job });
-        handle(Action::Submit("second task".into()), &cfg, &session, &mut run, &sink, &hub, &router, &fleet());
-        // the original run is still there — the same scope, not replaced.
-        // The scope is the tree, and the tree has no pointer to compare:
-        // cancel through the run's own scope and ask the first one.
-        assert!(run.is_some());
-        run.as_ref().unwrap().scope.cancel();
-        assert!(first_scope.is_cancelled(), "the run slot still holds the first scope");
-        // and a warning landed in the sink, naming the cause
-        let mut saw_warn = false;
-        while let Ok(m) = rx.try_recv() {
-            if let Msg::Note { sev: Sev::Warn, ref text } = m {
-                assert!(text.contains("already running"), "warn text: {text}");
-                saw_warn = true;
-            }
-        }
-        assert!(saw_warn, "the refused submit must surface a warning");
-        // tidy up
-        if let Some(a) = run {
-            a.scope.cancel();
-            a.job.abort();
-        }
     }
 
     #[test]
@@ -1954,7 +1639,7 @@ mod tests {
         // an error note instead of letting the error fall silent
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sink = ChannelSink::new(tx);
-        let scope = crate::cancel::CancelScope::new();
+        let scope = jingwei::CancelToken::new();
         crate::test_util::block_on(async move {
             let handle = tokio::spawn(async { panic!("intentional") });
             let a = RunHandle { scope, job: handle };
@@ -1968,244 +1653,12 @@ mod tests {
     fn run_handle_reap_is_silent_on_a_clean_join() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sink = ChannelSink::new(tx);
-        let scope = crate::cancel::CancelScope::new();
+        let scope = jingwei::CancelToken::new();
         crate::test_util::block_on(async move {
             let handle = tokio::spawn(async { /* fine */ });
             let a = RunHandle { scope, job: handle };
             a.reap(&sink).await;
         });
         assert!(rx.try_recv().is_err(), "no note on a clean join");
-    }
-
-    // ---- history file: save → load round trip -----------------------------
-
-    /// Point home_dir() at a temp dir for the lifetime of the test. The
-    /// loader and saver both consult home_dir(); the override has to
-    /// land before either is called. The guard removes the dir on drop.
-    ///
-    /// The override moves a process-global variable, so the test that
-    /// takes it also takes the env lock: without it, a sibling test
-    /// that moves the same variable at the same time would see the
-    /// wrong home.
-    struct HomeOverride(std::path::PathBuf);
-    impl Drop for HomeOverride {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
-    }
-
-    fn override_home(tag: &str) -> (HomeOverride, std::path::PathBuf) {
-        let p = crate::test_util::temp_dir(&format!("tui_home_{tag}"));
-        let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        std::env::set_var(var, &p);
-        (HomeOverride(p.clone()), p)
-    }
-
-    fn restore_home(prev: Option<std::ffi::OsString>) {
-        let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        match prev {
-            Some(v) => std::env::set_var(var, v),
-            None => std::env::remove_var(var),
-        }
-    }
-
-    #[test]
-    fn load_history_returns_empty_when_no_file_exists() {
-        let _lock = crate::test_util::env_lock();
-        let prev = if cfg!(windows) { std::env::var_os("USERPROFILE") } else { std::env::var_os("HOME") };
-        let (_g, _p) = override_home("missing");
-        assert!(load_history().is_empty());
-        restore_home(prev);
-    }
-
-    #[test]
-    fn save_then_load_history_round_trips() {
-        let _lock = crate::test_util::env_lock();
-        let prev = if cfg!(windows) { std::env::var_os("USERPROFILE") } else { std::env::var_os("HOME") };
-        let (_g, dir) = override_home("round");
-        let entries = vec!["first task".to_string(), "second\nmultiline".into(), "with \\ backslash".into()];
-        save_history(&entries);
-        let loaded = load_history();
-        assert_eq!(loaded, entries, "the loader recovers the saver's bytes exactly");
-        // one line per entry, on disk
-        let body = std::fs::read_to_string(dir.join(".jingwei_history")).unwrap();
-        assert_eq!(body.lines().count(), entries.len());
-        restore_home(prev);
-    }
-
-    #[test]
-    fn load_history_skips_blank_and_whitespace_only_lines() {
-        let _lock = crate::test_util::env_lock();
-        let prev = if cfg!(windows) { std::env::var_os("USERPROFILE") } else { std::env::var_os("HOME") };
-        let (_g, dir) = override_home("blank");
-        let mut body = String::new();
-        body.push_str(&escape("keep me"));
-        body.push('\n');
-        body.push_str("   \n");
-        body.push('\n');
-        body.push_str(&escape("also keep"));
-        body.push('\n');
-        std::fs::write(dir.join(".jingwei_history"), body).unwrap();
-        let loaded = load_history();
-        assert_eq!(loaded, vec!["keep me".to_string(), "also keep".to_string()]);
-        restore_home(prev);
-    }
-
-    #[test]
-    fn home_dir_returns_none_when_unset() {
-        let _lock = crate::test_util::env_lock();
-        let _prev = if cfg!(windows) { std::env::var_os("USERPROFILE") } else { std::env::var_os("HOME") };
-        let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        std::env::remove_var(var);
-        assert!(home_dir().is_none());
-        restore_home(_prev);
-    }
-
-    #[test]
-    fn home_dir_reads_the_platform_specific_variable() {
-        let _lock = crate::test_util::env_lock();
-        let _prev = if cfg!(windows) { std::env::var_os("USERPROFILE") } else { std::env::var_os("HOME") };
-        let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        std::env::set_var(var, "/tmp/some-test-home");
-        assert_eq!(home_dir().unwrap().to_str().unwrap(), "/tmp/some-test-home");
-        restore_home(_prev);
-    }
-
-    // ---- slash command parser & dispatcher -----------------------------
-
-    #[test]
-    fn parse_slash_recognises_a_leading_slash() {
-        let cmd = parse_slash("/model foo bar").expect("slash line");
-        assert_eq!(cmd.name, "model");
-        assert_eq!(cmd.args, vec!["foo", "bar"]);
-    }
-
-    #[test]
-    fn parse_slash_returns_none_for_plain_text() {
-        // a normal task — not a slash command — must fall through to submit
-        assert!(parse_slash("count files").is_none());
-        assert!(parse_slash("").is_none());
-        // leading whitespace + a slash is still a slash command once
-        // trimmed; the user typing "/model" with accidental indent is
-        // a command, not a plain task. The test pins that the parser
-        // owns the trim, so dispatchers can rely on a clean prefix.
-        assert!(parse_slash("  /model").is_some());
-    }
-
-    #[test]
-    fn parse_slash_keeps_the_original_case_of_args() {
-        let cmd = parse_slash("/Model MINIMAX/M3").unwrap();
-        assert_eq!(cmd.name, "Model");
-        assert_eq!(cmd.args, vec!["MINIMAX/M3"]);
-    }
-
-    #[tokio::test]
-    async fn slash_dispatch_unknown_command_yields_no_switch() {
-        // `/garbage` does not exist; the dispatcher surfaces a warning
-        // and returns None so the loop keeps its current cfg / convo.
-        let cfg = tcfg("https://x");
-        let session = session_state();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let sink = ChannelSink::new(tx);
-        let cmd = SlashCmd { name: "garbage", args: vec![] };
-        let hub = crate::mcp::Hub::empty();
-        let outcome = dispatch_slash(cmd, &cfg, &session, &None, &sink, &hub, &fleet());
-        // we don't read the warning Note — the sink it would land on is
-        // a fake channel — but we pin the outcome, which is what the
-        // loop acts on.
-        assert!(matches!(outcome, HandleOutcome::None), "garbage must not switch");
-    }
-
-    #[tokio::test]
-    async fn the_tui_prints_the_agents_table() {
-        // The human's own surface on the fleet: `/agents` renders
-        // through the banner path, the same one `/mcp list` uses.
-        let cfg = tcfg("https://x");
-        let session = session_state();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let sink = ChannelSink::new(tx);
-        let cmd = SlashCmd { name: "agents", args: vec![] };
-        let hub = crate::mcp::Hub::empty();
-        let outcome = dispatch_slash(cmd, &cfg, &session, &None, &sink, &hub, &fleet());
-        assert!(matches!(outcome, HandleOutcome::None));
-        let m = rx.try_recv().expect("the table was shown");
-        assert!(matches!(&m, Msg::Banner(t) if t == "no background agents"), "got: {m:?}");
-    }
-
-    #[tokio::test]
-    async fn slash_help_announces_available_commands() {
-        let cfg = tcfg("https://x");
-        let session = session_state();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let sink = ChannelSink::new(tx);
-        let cmd = SlashCmd { name: "help", args: vec![] };
-        let hub = crate::mcp::Hub::empty();
-        let outcome = dispatch_slash(cmd, &cfg, &session, &None, &sink, &hub, &fleet());
-        assert!(matches!(outcome, HandleOutcome::None));
-    }
-
-    #[test]
-    fn protocol_of_matches_case_insensitively() {
-        assert!(protocol_of("minimax").is_some());
-        assert!(protocol_of("MINIMAX").is_some());
-        assert!(protocol_of("Zai").is_some());
-        assert!(protocol_of("deepseek").is_some());
-        assert!(protocol_of("nope").is_none());
-    }
-
-    #[test]
-    fn slash_model_with_unknown_profile_yields_an_error_string() {
-        // No settings.json on disk → slash_model reports a clear error,
-        // returns HandleOutcome::None (no switch).
-        let _lock = crate::test_util::env_lock();
-        let _prev = std::env::var("HOME").ok();
-        let dir = crate::test_util::temp_dir("slash_unknown_profile");
-        std::env::set_var("HOME", dir);
-        // No settings file written — slash_model loads an empty Settings.
-        let cfg = tcfg("https://x");
-        let session = session_state();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let _sink = ChannelSink::new(tx);
-        let r = slash_model(vec!["minimax/MiniMax-M3"], &cfg, &session, &None);
-        match r {
-            Err(e) => assert!(e.contains("no profile named"), "got: {e}"),
-            Ok(_) => panic!("must error without settings"),
-        }
-        // restore HOME so other tests are not affected
-        if let Some(v) = _prev { std::env::set_var("HOME", v); } else { std::env::remove_var("HOME"); }
-    }
-
-    #[tokio::test]
-    async fn slash_model_starts_a_new_session_with_an_empty_transcript() {
-        // A new session is a new conversation: the old transcript belongs
-        // to the old session's file, and the new model's context must not
-        // inherit it. The switch happens under the session lock, so the
-        // transcript and the file move together.
-        let _lock = crate::test_util::env_lock();
-        let _prev = std::env::var("HOME").ok();
-        let dir = crate::test_util::temp_dir("slash_switch");
-        std::env::set_var("HOME", &dir);
-        let settings = serde_json::json!({
-            "$schema_version": 2,
-            "active": "zai/one",
-            "providers": {
-                "zai/one": {"protocol": "zai", "api_key": "k1", "base_url": "https://one"},
-                "zai/two": {"protocol": "zai", "api_key": "k2", "base_url": "https://two"},
-            },
-        });
-        std::fs::create_dir_all(dir.join(".jingwei")).unwrap();
-        std::fs::write(dir.join(".jingwei").join("settings.json"), settings.to_string()).unwrap();
-
-        let cfg = tcfg("https://one");
-        let session = session_state(); // seeded with one message
-        let r = slash_model(vec!["zai/two"], &cfg, &session, &None);
-        match r {
-            Ok(HandleOutcome::Switch { .. }) => {}
-            Ok(_) => panic!("the switch must produce a Switch outcome"),
-            Err(e) => panic!("the switch must succeed: {e}"),
-        }
-        let st = session.try_lock().expect("the switch released the lock");
-        assert!(st.ctx.history().is_empty(),
-            "the new session starts a new conversation — the old transcript does not carry over");
-
-        if let Some(v) = _prev { std::env::set_var("HOME", v); } else { std::env::remove_var("HOME"); }
     }
 }

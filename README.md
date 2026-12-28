@@ -1,453 +1,144 @@
 # jingwei · 精卫
 
-> 炎帝之少女，名曰女娃。女娃游于东海，溺而不返，故为精卫，
-> 常衔西山之木石，以堙于东海。 ——《山海经·北山经》
+jingwei 是一个使用 Anthropic Messages 协议的单代理编码助手。它在启动目录中查找、阅读和修改代码。终端界面与脚本模式共用同一个执行循环。
 
-**jingwei** is a minimal coding agent. Give it a task and it carries stones —
-one command, one edit at a time — until the sea is land.
+模型只可以调用 **Glob、Read、Edit、Grep**。jingwei 没有命令执行、MCP 或后台代理能力。构建、测试和质量评估由使用者或 CI 执行。
 
-**Providers live behind a port.** Pick the wire protocol and jingwei speaks
-it: minimax (default — the Messages wire, where the vendor names both its
-endpoint `https://api.minimax.cn/anthropic` and its flagship `MiniMax-M3`,
-so a key alone is a whole config), zai (Chat Completions with preserved
-thinking — endpoint and flagship `glm-5.3-flash` named too), and deepseek
-(the Chat Completions dialect plus a thinking toggle; it names its own
-endpoint too). Every other Messages- or Chat-Completions-compatible
-endpoint still works by pointing `--base-url` at it.
+## 开始使用
 
-Model/view/update TUI on ratatui + crossterm; agent core speaks the wire.
-Cross-platform (Linux / macOS / Windows). Release binary ~3 MB.
-
-## Setup
-
-Everything is a CLI flag — no environment variables to set. At minimum you
-need an API key; the endpoint and model default to each vendor's own:
+使用当前稳定版 Rust 构建。
 
 ```sh
-jingwei --api-key <your-api-key> "task"
+cargo build --release --locked
 ```
 
-Override the defaults when you want a different endpoint or model:
-
-```sh
-jingwei --api-key <key> --base-url https://your-endpoint -m your-model "task"
-jingwei --protocol zai    --effort high "task"
-jingwei --protocol deepseek --thinking strip "task"
-```
-
-Other knobs:
-
-```sh
---cache auto|active           # server cache mode (active = cache_control breakpoints on Messages wire)
---thinking preserve|strip     # whether to keep reasoning in sent history
---effort low|medium|high|max  # reasoning effort; unset sends nothing
---max-tokens 131072           # per-turn output cap
---context-size 1000000        # trim history when the estimate exceeds this
---max-turns 100               # stop the agent loop after N turns
---max-agents 4                # how many background agents may run at once (0 disables spawning)
---agent-wait-ms 120000        # how long wait_agents waits before it reports "still running"
-NO_COLOR=1                    # disable colors (both frontends honor the industry standard)
-```
-
-Build:
-
-```sh
-cargo build --release
-```
-
-The binary is at `./target/release/jingwei` (or `jingwei.exe` on Windows).
-
-Cross-compile to Windows from Linux:
-
-```sh
-rustup target add x86_64-pc-windows-gnu
-cargo build --release --target x86_64-pc-windows-gnu
-```
-
-## Usage
-
-```sh
-# DeepSeek's own endpoint (deepseek protocol knows it — no --base-url needed)
-jingwei --protocol deepseek -m deepseek-flash "count *.rs files"
-
-# MiniMax — the default; endpoint and flagship known, active cache + effort
-jingwei --cache active --effort high "count *.rs files"
-
-# Zai (智谱) — endpoint and flagship known; preserved thinking on by default
-jingwei --protocol zai --effort high "count *.rs files"
-
-# DeepSeek, thinking off (the wire's honest strip: thinking disabled)
-jingwei --protocol deepseek --thinking strip "quick question"
-
-jingwei    # interactive REPL
-jingwei -c            # resume the newest session from this project
-jingwei --resume 20260916-1156    # resume by id prefix
-jingwei --list        # this project's sessions (--all: every project's)
-jingwei --help    # full flag list
-```
-
-### REPL
-
-With no prompt, jingwei opens a REPL. `/exit` quits; Ctrl-C clears the
-current line, Ctrl-D exits; an API error is reported but doesn't kill the
-session. In the TUI,
-input history is saved to `~/.jingwei_history` and reloaded on start; the
-plain log (pipes, one-shots) has no editor, so it keeps
-your shell's own line editing and history instead. Each answer (including the
-final text turn of an agent run) stays in the conversation, so follow-ups keep
-context.
-
-`/agents` lists the session's background agents — one row each: id, label,
-state, elapsed, tools called, and the report of any agent that has
-finished and not been read yet. `/agents stop <id>` stops one. Both
-frontends share one implementation (`src/agent/cmd.rs`), the way `/mcp`
-does, so the human can see and stop a runaway worker without going
-through the model.
-
-Today the table is empty whenever the human can reach the command. A
-worker lives inside a run, and the run holds the input — the TUI locks
-the editor while it works, the plain reader waits on the model — so
-`/agents` is read between runs, and the fleet is closed when the run
-ends. Reaching a live fleet is a named follow-up, not something this
-README claims.
-
-The interactive UI is an inline TUI (crossterm, with ratatui only for the
-review overlay) that owns a small framed pane — separator rules above and
-below the input row, a live status bar underneath — at the bottom of the
-screen you already had. The bar is the session's ledger, flush right
-(model, effort tier, cache hit rate, `ctx used/--context-size` — checked
-occasionally, shed in that reverse order as the pane narrows). While a
-task runs the pane only ever grows, and when a reasoning block folds the
-rows it held become blank reserve — so the status bar never walks between
-rows and nothing opens under the bar as thoughts fold and restream. The
-reserve is blank, never the folded reasoning: only a live, streaming block
-is ever drawn above the input. Everything
-above is the terminal's own scrollback:
-finished lines are appended to it, so the mouse wheel, text selection, and
-whatever was on screen before jingwei started keep working; there is no
-alternate screen and no mouse capture while the REPL runs. The editor is
-ours — grapheme-safe caret, **multi-line composing** (Ctrl-J breaks the
-line — on every terminal, and with an input method too: the text stays
-plain UTF-8, which is what a Chinese IME needs), line-wise Home/End,
-history recall
-(`~/.jingwei_history`), word deletes — no readline dependency. Submitting
-clears the input line for the next task; Up recalls the last one. Pipes,
-one-shot runs get the plain line-oriented log
-instead.
-
-Reasoning arrives *live and folded*: while a block streams, the pane shows
-it as it arrives (`◌ thought #2 · 4 lines · 12s` plus its moving tail) — a
-frozen pane cannot tell "thinking" from "hung". When it closes, it lands
-as one dim marker that previews its first line (`▸ thought #3 · checking
-Cargo.toml … +13`) instead of a wall of text. **Ctrl-O unfolds everything**
-— thoughts and tool-output tails alike — into a scrollable full-screen
-review (the one place an alternate screen is used, and only while it is
-open); Ctrl-O again returns to the prompt, and what has been unfolded never
-refolds. Folded bodies hang from a `│` gutter — structure, not color, so
-the hierarchy survives NO_COLOR and DIM-blind terminals. Long lines wrap:
-the scrollback wraps at the width each row was flushed with (the wrap is
-baked, the way a shell's own output is), and the review overlay re-wraps
-at the live width as the terminal is resized. The pane itself is resized
-by clearing the screen and reprinting the visible tail at the new width —
-the pane stays anchored at the bottom, and nothing that already rode into
-the scrollback is reprinted — because the terminal's own reflow of a width
-change is not something we try to preserve, only to overwrite. Only the
-pane's live rows —
-the streaming tail, the status bar — stay one physical row each. There are
-no display switches: folding is simply how reasoning is shown, in the TUI
-and in the plain log alike.
-
-### Sessions
-
-Interactive conversations persist across processes, one subdirectory per
-project: `~/.jingwei/projects/<project>/<id>.jsonl`,
-where `<project>` is the working directory's canonical path flattened to
-`-`. The file's header records the true `cwd`, model, and protocol; every
-following line is one message of the internal history, appended **at run
-boundaries only** (so the file never ends mid-run: an interrupted run
-leaves it at its last complete run, a hard kill never corrupts what came
-before, and a history the context trim shrank is rewritten atomically).
-`-c`/`--continue` resumes **this project's** newest session; `--resume
-<ID>` resumes by id prefix within the project; `--list` shows this
-project's sessions (newest first), `--list --all` every project's (with a
-DIR column). One-shot runs stay ephemeral unless resumed. Sessions store
-the internal history, not any vendor's wire format, so a session resumes
-on a different model, protocol, or endpoint than it started with (the
-banner notes a model change). History round-trips **byte-identically** —
-canonical JSON — so resuming with the same binary and flags keeps provider
-prefix caches warm. Two
-wrinkles of the encoding are accepted: a literal `-` in a directory name
-collides with a separator (`/a-b` and `/a/b` share a project — the
-header's cwd still tells them apart, and resuming across the clash notes
-that the tree moved), and renaming a project directory starts a new
-namespace (the old files stay where they were).
-
-## Architecture
-
-The crate is a library plus a thin binary: `src/lib.rs` composes, and
-`src/main.rs` is 37 lines — the tokio runtime, the exit codes, the error
-banner, nothing else.
-
-The agent core never touches a terminal: it emits `Msg`s through a display
-port (`src/ui/mod.rs`), and a frontend interprets them —
-
-- **TUI** (`src/ui/tui/`, on a terminal): an Elm-style single state tree.
-  `model.rs` is plain data (no clocks, no I/O), `update.rs` is a pure
-  event→state function, `view.rs` is a pure state→screen function, and
-  `mod.rs` is the only impure shell — raw mode, the event loop, the blit.
-  Every UI rule (grapheme-safe editing, history recall, scroll clamping,
-  follow-the-tail, the fold ratchet) is a unit-tested fact about pure
-  functions; no terminal needed to test the UI.
-- **plain** (`src/ui/plain.rs`; pipes, one-shot runs):
-  a pure fold over the same messages into a line-oriented log, plus the
-  dumb line reader that drives it.
-
-The port module is only the contract: the `Msg` type (with its documented
-ordering), the usage shape it carries, the `Show` sink the core emits
-through, and the vocabulary both frontends render with — the prompt, the
-thought marker, width measurement, the color gate (`NO_COLOR` honored
-everywhere; `NO_COLOR` opts out). The core is handed a
-`&dyn Show` and never learns which frontend is listening — there is no
-process-global sink, so a run's frontend is a detail the composition root
-plugs in: the terminal TUI, the plain log, or (one day) a web socket that
-ships the same `Msg`s as JSON. The port imports no frontend; the frontends
-import the port.
-
-Under the port the agent became a value, and the run became a function. An
-**agent** (`src/agent/`) is a plain value — id, name, role, task,
-lifecycle, report, the tools it called, what it spent — with no I/O and
-no handles, so the frontends can clone and render it, the file ledger and
-the cancel scope can key on it, and two callers can finally be told apart.
-Its **role** is `Main` (the conversation the human is talking to) or
-`Worker` (one the fleet spawned). A **context**
-(`src/core/context.rs`) is one agent's model-visible state: the system
-text, the in-band reminders, the tool surface, the transcript it owns,
-and the trim budget that trims it — so two agents can never trim each
-other's messages. A **run** is one function, `workflow::run_task`
-(`src/workflow/mod.rs`): the task goes on disk before the first model
-call, the run is bracketed by exactly one begin and one end, and the
-fleet is opened and closed with the run. The one-shot, the plain REPL and
-the TUI no longer each spell that sequence out.
-
-The **fleet** (`src/workflow/exec.rs`) is the one runtime capability the
-round added: the main agent can start background agents that work in
-parallel, each with its own transcript, its own context budget, its own
-cancel token and its own sink. They run the *same* turn code with the
-*same* tools; what makes them safe is not a smaller toolbox but the
-ledger (each agent keeps its own view of the files it has seen) and the
-bounds the fleet puts on the fan-out. The main agent collects the
-reports itself, with `wait_agents` — nothing is slipped into its
-transcript behind its back — and a run that ends with workers still live
-stops them and lets them go.
-
-The port grew exactly one variant for this: `Msg::FromAgent { id, event }`
-carries a background agent's events **wrapped**. The wrapper is the
-attribution — the inner usage and the inner end-of-turn belong to that
-agent and never to the session's totals, so a worker's spending cannot
-inflate the bar, and a worker can never end the human's turn.
-
-The **lifecycle** (`src/agent/instance.rs`, `src/agent/manager.rs`) is the
-other end of the same idea: a *top-level* agent that outlives one task. An
-**instance** holds a session, a context, a config and a fleet of its own,
-and it runs task after task in that one context, so the second task knows
-what the first one was about. It has four states — idle, running, stopping,
-stopped — and the table between them is the whole story: a stop owns the
-state from the moment it begins, so a task that ends while the instance is
-stopping does not put it back. The **manager** is the four operations on
-those instances — create, execute, stop, dispose — and the one policy it
-holds: a session is advanced by one instance at a time, because two
-instances on one session would write one transcript over each other. A
-stop is the cooperative cancel the run boundary already uses; a task that
-will not let go is reported as such rather than pretended away. The layer
-is crate-internal for now: the frontends still drive the run boundary
-directly, and the layer is called by the crate's own tests.
-
-Providers sit behind a port of their own. The core speaks one internal
-history and asks the composition root which wire to hand it to; each wire
-is a self-contained adapter that owns its translation *and* its rules —
-what a vendor accepts (`deepseek` and `zai` reject `--cache active`: their
-caches are implicit, nothing to mark; all three refuse `--effort` with
-`--thinking strip`: their wires want every past turn's reasoning back once
-tools are in play), how a policy flag becomes wire fields (`--thinking
-strip` erases history blocks on minimax and parks the model at `thinking:
-disabled` on deepseek; on zai it is simply *not kept* — the flagship
-thinks whether asked or not, `disabled` is a hard 400 — while `preserve`
-there spells `clear_thinking: false`, *preserved thinking*, the vendor's
-own recommendation for agents because the echoed reasoning rides the
-cached prefix), and how the usage ledger maps back (each vendor's cache
-fields folded into the one internal "input is non-cached input" contract
-the ctx gauge and cache% read). Vendors that share the Chat Completions
-dialect share its neutral machinery (message translation, SSE assembly) —
-the dialect names no vendor, so no vendor's details can leak into
-another's.
-
-## The three knobs people confuse
-
-| Knob | Layer | What it controls |
-| --- | --- | --- |
-| `--thinking preserve\|strip` | client policy | whether reasoning blocks from earlier turns stay in the history you send back |
-| `--effort low\|medium\|high\|max` | request | reasoning effort, when the endpoint offers the knob: `reasoning_effort` on the zai wire (low/high/max are its words; medium folds into high — the word is a hard 400 there), `thinking` `adaptive` + a `budget_tokens` tier on the minimax wire (low 1024 · medium 8k · high 32k · max = max-tokens minus a floor for the reply), `reasoning_effort` on the deepseek wire (low/high/max are its words; it maps medium→high itself). Unset sends nothing — the endpoint's default rules |
-| `--cache auto\|active` | cost/latency | `auto`: rely on the server's implicit cache — minimax, zai and deepseek all report their hits in `usage`, so the bar's cache% and the ctx gauge read true on every wire. `active`: mark `cache_control` breakpoints (system + last tool) — minimax's Messages wire, natively. zai's and deepseek's caches need no switch at all |
-| interleaved thinking | model capability | whether the model can reason between tool calls within a turn — not a client switch; jingwei just keeps turn structure intact so it can happen |
-
-They interact (preserved thinking makes the cached prefix longer and more
-stable), but they are different axes: thinking decides what is in the context,
-caching decides how the server bills and accelerates that context.
-
-## Tools
-
-| Tool         | What it does                                             |
-| ------------ | -------------------------------------------------------- |
-| `bash`       | Runs a shell command (`sh -c` on Unix, `cmd /C` on Win). |
-| `read_file`  | Reads a file.                                            |
-| `write_file` | Writes a file, creating parent dirs.                     |
-| `edit_file`  | Replaces `old` with `new` — exactly, then line by line ignoring indentation. Names the line numbers when `old` is ambiguous; `replace_all` replaces every occurrence; `edits` applies several pairs in one all-or-nothing call. |
-
-Those four are the whole built-in registry, and it stays four. The fleet
-adds four more, in their own table, and they are a *separate provider*:
-only the main agent sees them, and a worker never does.
-
-| Tool          | What it does                                             |
-| ------------- | -------------------------------------------------------- |
-| `spawn_agent` | Starts a background agent on one self-contained task and returns its id. The agent has its own conversation, its own context window and its own cancel token, and shares this session's workspace, shell and file ledger. |
-| `wait_agents` | Waits for background agents to finish and takes their reports. A report is delivered once; an agent that is still running comes back as still running. |
-| `stop_agent`  | Stops one background agent. Whatever it already produced is kept and reported back. |
-| `list_agents` | Lists this session's background agents: id, label, state, elapsed, tools called — and a finished agent's report, if it has not been taken yet. |
-
-jingwei also speaks the **Model Context Protocol** — external servers can
-expose their own tools, and jingwei offers them to the model with the same
-shape as the built-in ones. See [MCP](#mcp) below.
-
-`edit_file` is the tool with the most policy, all of it aimed at keeping the
-work in one trip. It matches exactly first, then line by line with indentation
-ignored — the model may copy a line rather than every byte of it — and shifts
-`new` to the indentation the file actually uses. An ambiguous `old` is refused
-*with the line numbers of every occurrence and the two ways out* (widen the
-context, or `replace_all`) instead of the bare demand that it be unique, which
-only buys a retry with more text pasted in. `edits` carries several pairs in one
-call, resolved in order against one buffer and either all applied or none — that
-is the way to do a rename or a repeated idiom without reaching for `write_file`,
-which is the blunt tool that can quietly overwrite uncommitted work.
-
-The write itself is a temp file plus a rename (as `session.rs` has always done),
-so no crash can leave a truncated file behind. And both `edit_file` and
-`write_file` keep a ledger of the bytes they last saw in each path: if the file
-on disk is not those bytes — the user's editor, a formatter, another agent — the
-write is refused and the tool says to re-read first. That is the one strict
-check that pays for itself. It is deliberately not a read-before-edit gate: a
-file jingwei has never seen is written as before, because a gate that fires on
-"you read it through bash" costs a turn and protects nothing.
-
-Every tool call is echoed to the terminal: the tool name, a summary of its
-arguments (the command, the path, …) and the first 20 lines of its output.
-Tool outputs above `MAX_TOOL_OUTPUT` (50 KB) are truncated before they go back
-to the model. The agent loop stops after `--max-turns` (default 100) iterations —
-even 精卫 has a budget.
-
-## MCP
-
-The Model Context Protocol is how jingwei extends its tool set without
-forking: an external process speaks JSON-RPC over stdio (or HTTP), jingwei
-asks it for its tools on startup, and the model sees them with the same
-`{name, description, input_schema}` shape it sees the built-ins.
-
-### Configuration
-
-Two places the configuration can live:
-
-- `~/.jingwei/mcp.json` — every workspace picks it up.
-- `<cwd>/.mcp.json` — this project's own servers. A name defined in
-  both files is the project's (it is the more specific of the two).
-
-Both files use the shape every MCP client (Claude Code, Cursor, VS Code,
-…) writes — servers under `mcpServers`:
+将 [settings.example.json](settings.example.json) 的内容复制到用户目录下的 `~/.jingwei/settings.json`，填写自己的密钥与模型名。Windows 用户目录取自 `USERPROFILE`。请限制配置文件的读取权限，不要将凭据提交到仓库。
 
 ```json
 {
-  "mcpServers": {
-    "files":  {"command": "npx",  "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]},
-    "github": {"url": "https://api.githubcopilot.com/mcp/", "headers": {"Authorization": "Bearer ..."}}
+  "default_model": "main/YOUR_MODEL",
+  "default_effort": "high",
+  "max_turns": 100,
+  "providers": {
+    "main": {
+      "base_url": "https://api.anthropic.com",
+      "api_key": "YOUR_API_KEY",
+      "models": {
+        "YOUR_MODEL": {
+          "max_tokens": 8192,
+          "context_size": 200000,
+          "thinking_level_map": {
+            "minimal": null,
+            "xhigh": "high",
+            "max": "max"
+          }
+        },
+        "YOUR_FAST_MODEL": {
+          "max_tokens": 4096,
+          "context_size": 128000,
+          "effort": "low"
+        }
+      }
+    }
   }
 }
 ```
 
-`command` (with `args`, `env`) speaks stdio; `url` (with `headers`) speaks
-streamable HTTP. `${VAR}` is expanded in every string field, with the
-usual `${VAR:-default}` for optional ones. A server that did not come up
-at startup does not cost the session — the model only sees the tools of
-the ones that did, and `/mcp` says which was missing and why.
+`default_model` 使用 `供应商名/模型ID`，只在第一个斜杠处分割。供应商名自定，同一连接下的模型共享地址和密钥。模型 ID 原样传给服务。请求路径为 `{base_url}/v1/messages`，使用 `x-api-key` 并请求流式输出。使用可信的 HTTPS 地址，本地测试可使用 HTTP。
 
-### `/mcp` in the REPL
+### 推理强度
 
-Both frontends handle a `/mcp` family of commands, the same way:
+新会话优先使用启动参数 `--effort`，其次是模型的 `effort`、全局 `default_effort`。都未配置时，省略请求中的 `output_config`，由服务决定。可选的模型字段 `thinking` 和 `cache_control` 接受对象，独立传给服务。
 
-| command              | what it does                                              |
-| -------------------- | --------------------------------------------------------- |
-| `/mcp`               | one line per server, plus the tools it offers             |
-| `/mcp list`          | one row per server: name, state (`ready`/`failed`/…), tools |
-| `/mcp enable <name>` | reconnect a server that was disabled                      |
-| `/mcp disable <name>`| take a server offline without losing its configuration    |
-| `/mcp reconnect <name>` | close any live connection and reopen with the stored config |
-| `/mcp disconnect <name>` | close the live connection, configuration preserved       |
+每个模型可用 `thinking_level_map` 把用户选择的等级映射到服务接收的 `output_config.effort`。字符串指定发送值，`null` 隐藏并禁用该等级。示例中 `xhigh` 发送 `high`，`max` 发送 `max`，`minimal` 不可选。请按模型实际支持的取值填写。
 
-A server's tools are advertised to the model as `mcp__<server>__<tool>` —
-the same convention every other MCP client uses. A call that the server
-cannot answer, or one to a server that was disabled mid-session, comes
-back as a sentence the model can read: `error: mcp server <name> is
-disabled; enable it with /mcp enable <name>`.
+| 选择的等级 | 未指定映射时的行为 |
+|---|---|
+| `off` | 省略 effort 参数，保留原来的 thinking 设置 |
+| `minimal` | 发送 `low` |
+| `low`、`medium`、`high` | 原样发送 |
+| `xhigh`、`max` | 必须在映射中显式启用 |
 
-A command takes effect on the registry at once — the tool list changes at
-once, so the model stops seeing a disabled server's tools on the next turn
-— and on the server's connection at that server's next safe point. A call
-already running on that server is allowed to finish: the command does not
-cancel it. Calls to different servers overlap; calls to one server are one
-at a time, because the hub serializes a server's calls on purpose, so one
-server's calls keep one order.
+完全不支持 effort 的模型可单独设置 `"effort": "off"` 并省略映射，该模型只允许 off。全局默认等级在某个模型不可用时，需为该模型单独指定可用默认值。配置会在启动时完整校验，服务拒绝某个等级时不会自动降级。
 
-`/mcp disable` and `/mcp disconnect` need no new connection, so they are
-answered at once — whatever that server is doing. `/mcp enable` and
-`/mcp reconnect` do need one, so they are answered when it is up, which is
-behind anything that server was already doing.
+`max_tokens` 限制单次回答长度。`context_size` 是对话裁剪预算，按序列化后约 3 字节一个 token 估算。裁剪保留当前任务和最近的工具结果，实际请求仍可能超过服务限制。`max_turns` 限制每个任务的模型轮数，默认 100，重试不占新一轮。
 
-Two commands on one server never wait on each other's effect on the
-registry — that happens as soon as the command is handled — so their
-connections can come up in either order. The later command is the one that
-stands — the registry's view is the later command's — and the earlier one
-is told it was superseded: a connection that comes up after the server was
-taken offline does not bring it back.
+配置只在启动时读取。没有登录向导、供应商默认值或 jingwei 专属环境变量。系统目录定位仍使用 `HOME` 或 `USERPROFILE`，终端尊重 `NO_COLOR`。0.3 版本采用新格式，旧配置需手动替换，旧会话不会被迁移或覆盖。
 
-1. POST `{base}/v1/messages` (minimax — base defaulting to
-   `https://api.minimax.cn/anthropic`, model to `MiniMax-M3`) or
-   `{base}/chat/completions` (zai — base defaulting to
-   `https://open.bigmodel.cn/api/paas/v4`, model to `glm-5.3-flash` — and
-   deepseek, base defaulting to `https://api.deepseek.com`) with `model`,
-   `system`, `tools`, `messages` — streaming by default (`-S` to block).
-2. Each turn the model returns content. Text is printed as it streams, tool
-   calls are executed, results go back in the next request. Reasoning blocks
-   are preserved or stripped per `--thinking`. Every assistant turn — including
-   the final answer — is kept in history, so follow-up questions keep context.
-3. Caching: `--cache auto` relies on the server's passive prefix cache;
-   `--cache active` adds `cache_control` breakpoints (system + last tool)
-   on the Messages wire. DeepSeek's disk cache is neither: always on, no
-   breakpoints, its hit/miss reported in every response's `usage`
-   (`prompt_cache_hit_tokens`) and folded into the cache% the bar shows.
-   Cache stats are printed from each response's `usage`.
+## 终端与脚本
 
-## Tests
+以下示例假设已将构建得到的 `jingwei` 放在 PATH 中。请先进入需要处理的项目目录。
 
 ```sh
-cargo check --tests    # the gate: cheap, catches signature drift
-cargo test             # 958 unit tests + 23 integration tests
+jingwei
+jingwei --model main/YOUR_FAST_MODEL
+jingwei --effort high "审查当前项目"
+jingwei "找到用户注册的入口"
+jingwei --no-session "检查文档中的错误链接"
+jingwei < task.txt > answer.txt
+jingwei --list
+jingwei --continue
+jingwei --resume SESSION_ID "继续上一个任务"
 ```
 
-The architecture test (`tests/architecture.rs`) checks the layering: it
-resolves every crate-internal import in `src/` to the module that owns
-it and fails on an upward edge. The compile error is not what it is for:
-a production import of the test-only helper is a hard `E0432` under every
-cargo command — `test_util` lives behind `#[cfg(test)]`, and the lib is
-also built without it, as the bin's and the integration tests' dependency.
-The rule is what names it: `L5/"agent::runner" -> T/"test_util"`.
+- 无参数且输入输出均为终端时进入 TUI。Enter 提交，Ctrl-J 换行，Ctrl-O 展开或查看，Ctrl-C 取消任务，再按一次可退出运行中的任务界面。
+- `/model` 列出模型，`/model main/YOUR_FAST_MODEL` 切换模型并使用其默认等级。`/effort` 查看当前等级和可选范围，`/effort high` 调整等级，`/effort default` 恢复该模型在配置文件中的默认值。
+- **每次更改模型或等级都开启新会话**，即使两个等级映射到同一发送值。新会话不携带旧对话或文件读取记录。重选当前项、参数非法或切换失败时保留原会话。所有选择只在当前进程生效，配置文件保持不变。`/help` 查看命令，`/quit` 退出。
+- 传入任务参数时执行一次。没有任务参数且标准输入是管道时，读取全部输入作为一个任务。标准输出只包含最终答案。会话 ID、工具进度和错误写入标准错误。
+- 退出码 0 表示模型给出了最终回答，1 表示执行失败或达到轮数上限，2 表示参数或配置错误，130 表示用户中断。代码正确性需另行验证。
+
+## 文件工具
+
+| 工具 | 参数 | 行为 |
+| --- | --- | --- |
+| Glob | `pattern`, `path?` | 相对搜索目录匹配文件，如 `**/*.rs` |
+| Read | `path`, `offset?`, `limit?` | 按行读取 UTF-8 文本，起始行为 1 |
+| Edit | `path`, `old`, `new` | 精确替换唯一一处原文，空 `new` 删除匹配文本 |
+| Grep | `pattern`, `path?`, `glob?` | Rust 正则逐行搜索，输出文件名、行号和内容 |
+
+文件操作以启动目录为根。拒绝父目录跳转、越界符号链接及特殊文件。仅自动加载根目录的 `AGENTS.md`，子目录指令可由 Read 读取。搜索按文件名排序，不跟随目录树中的符号链接，通常跳过版本控制、常见构建和依赖目录以及 `.jingwei`。单文件文本上限 8 MiB，读取与搜索结果约 50,000 字节，搜索最多 500 项。
+
+Edit 新建文件时传入空 `old`，会创建父目录，目标被抢先创建时拒绝覆盖。修改已有文件前必须 Read，空文件也一样。内容在读取后发生变化时要求重新读取。写入使用同目录临时文件，替换已有文件时保留权限。中断已经开始的写入会等待其结果。
+
+路径检查与写入之间仍有时间窗口。请在可信的工作目录运行，避免并发替换目录或符号链接。处理不可信项目时建议额外使用操作系统隔离。
+
+## 会话与归因
+
+两种模式默认都写入 `~/.jingwei/sessions/<工作区路径摘要>/<会话 ID>.jsonl`。TUI 输入历史单独保存在 `~/.jingwei/history.json`。`--no-session` 禁用这两项持久化，不能与续聊参数一起使用。日志包含用户输入、模型内容、工具参数和代码片段，请按项目敏感数据管理。
+
+`--list` 按新到旧列出当前工作区的 v2 会话 ID，`--continue` 选最新一个。旧格式仅保留在磁盘上。恢复使用原会话的等级，修改默认值不会改变它。恢复时校验工作区、供应商、模型、服务地址、实际映射及运行参数。不同参数需要开启新会话。允许轮换密钥，禁止同时写入同一会话。恢复不会重放工具，也不会继承上次进程的文件读取记录。
+
+每行包含 `type`、单调递增的 `seq` 和 Unix 毫秒时间戳 `time_ms`。文件头之后的每行都有 `run_id`。
+
+| 事件 | 用于归因的字段 |
+| --- | --- |
+| `session` | 格式版本、会话 ID、工作区、供应商、模型、服务来源和地址摘要、程序版本、提示词摘要、所选 `effort`、实际发送的 `wire_effort`（省略时为 `null`）、上下文和输出上限、轮数上限、可选的 thinking 和缓存设置 |
+| `run_start` | 用户任务、运行模式 |
+| `trim` | 从当前模型历史移除的消息起点（从 0 开始）和数量，磁盘记录保留 |
+| `request` | `step`、`attempt`、消息数、请求字节数 |
+| `response` | 耗时、用量、停止原因及包含工具调用的内容块 |
+| `request_error` | 失败的轮次、尝试序号、耗时和错误 |
+| `tool_result` | 调用 ID、状态、耗时、输出，写入成功时附带路径、行号、变更类型和前后摘要 |
+| `run_end` | 总耗时、轮数、错误及 `completed`、`failed`、`cancelled`、`max_turns` 之一 |
+
+外部评测使用会话 ID 和 `run_id` 关联一个任务。使用 `step`、`attempt` 关联请求和响应，再用响应中 `tool_use` 的 `id` 对应工具结果。Edit 的 `old` 和 `new` 在调用参数中，可与 `change` 的文件摘要核对。没有结束事件表示该任务未正常收尾。缺失工具结果时按结果未知处理。
+
+日志只追加已完成事件。恢复时舍弃最后一个换行符之后未完成的记录，中间记录损坏会报错。写入失败会停止继续执行。会话不保存 HTTP 认证头或完整请求体。
+
+## 工程结构与验证
+
+[依赖图](docs/jingwei-deps.mmd) 展示生产模块的依赖关系。`settings` 负责配置校验、等级映射和模型解析。Agent 使用固定的 `ModelConfig`，由 Anthropic 模块将解析结果转换为请求体。binary 组装应用并选择前端。Agent 发出临时显示消息和可持久化事件，应用层将它们分别交给前端和会话文件。工具层集中检查工作区边界。TUI 将状态、输入处理、绘制与终端 I/O 分开。
+
+```sh
+cargo fmt --all -- --check
+cargo check --tests --locked
+cargo test --locked
+cargo clippy --all-targets --locked
+cargo build --release --locked
+```
+
+集成测试使用临时目录和本地回环 HTTP 服务，不需要真实密钥。架构测试使用 Rust 语法树检查生产代码的模块依赖。
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT](LICENSE)

@@ -1,189 +1,259 @@
-//! The agent, as a value.
-//!
-//! Until now "the agent" was an adjective: the thing that was currently
-//! talking to the model, named only by the call that happened to be
-//! running. This module gives it a name, an id, a role, a task, and a
-//! lifecycle — a plain value, with no I/O, no async, and no handles — so
-//! that the UI can clone and render it, the ledger and the cancel scope
-//! can key on it, and two callers can finally be told apart.
-//!
-//! The lifecycle is **not** duplicated here. The agent *owns* a
-//! [`Turn`] — the state machine in [`crate::core::turn`] — and reads it
-//! through it. A second copy of "is this agent still running" would be
-//! exactly the kind of two-sources-of-truth this refactor exists to
-//! remove.
-//!
-//! The fleet lives in [`crate::workflow::exec`]; this module holds the
-//! pieces it is made of: the [`roster`] of live agents, the [`runner`]
-//! that drives one agent, the [`worker`] that runs one in the
-//! background, the [`tools`] the main agent uses to manage them, and
-//! the [`cmd`] the human uses.
-//!
-//! The [`instance`] and the [`manager`] are the other end of the same
-//! coin: a **top-level** agent that outlives a single task, and the
-//! place that keeps track of the ones that are alive. The fleet's
-//! workers live inside a run; an instance lives across many.
-//!
-//! The id lives in [`crate::core::ids`] (L0), not here, because the
-//! modules *below* this one — the cancel scope, the ledger, the tool port
-//! — have to be able to name it. It is re-exported so the agent module and
-//! the rest of the crate can say `agent::AgentId` where that reads better.
+mod context;
+mod event;
+mod prompt;
+use crate::{
+    anthropic,
+    message::{Msg, Show},
+    tools::{self, Workspace},
+    CancelToken, Error, ModelConfig, Result,
+};
+use context::Context;
+use event::WriteRecord;
+pub use event::{Record, Status};
+use serde_json::Value;
+use std::{path::Path, sync::Arc, time::Instant};
 
-use crate::core::turn::{Turn, TurnState};
-use crate::ui::Usage;
-
-pub(crate) mod cmd;
-/// The lifecycle layer: one top-level agent, one session, many tasks.
-///
-/// It stands on its own — the frontends keep driving the run boundary
-/// directly, and the layer is called by the crate's own tests — so the
-/// compiler is told once, here, that the layer is not dead but *new*.
-#[allow(dead_code)]
-pub(crate) mod instance;
-/// The manager: the live instances, and the four operations on them.
-#[allow(dead_code)]
-pub(crate) mod manager;
-pub(crate) mod roster;
-pub(crate) mod runner;
-pub(crate) mod tools;
-pub(crate) mod worker;
-
-pub(crate) use crate::core::ids::AgentId;
-
-/// What an agent is for. The main agent talks to the human; a worker is
-/// one the fleet spawns to work a task of its own.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum AgentRole {
-    /// The conversation the human is talking to.
-    Main,
-    /// An agent the fleet spawned.
-    Worker,
+pub struct Agent {
+    config: ModelConfig,
+    system: String,
+    context: Context,
+    workspace: Arc<std::sync::Mutex<Workspace>>,
 }
-
-/// One agent: who it is, what it was asked, how far it got, and what it
-/// cost.
-///
-/// The fields the frontends and the tables key on are `pub(crate)` so the
-/// modules that need them can read them; the lifecycle stays behind
-/// [`Agent::state`] and friends, so there is exactly one copy of it.
-#[derive(Clone)]
-pub(crate) struct Agent {
-    /// Who this is. The ledger keys on it; the cancel scope holds one
-    /// token per id; the UI shows it.
-    pub(crate) id: AgentId,
-    /// A short, human-facing name ("main", or a worker's label).
-    pub(crate) name: String,
-    /// Main or Worker.
-    ///
-    /// The depth-one rule is checked on the *id*, in the dispatch, where
-    /// the call arrives — so nothing reads the role yet. It is here
-    /// because the value says what the agent *is*, and the fleet's
-    /// record is a projection of it, not the other way round.
-    #[allow(dead_code)]
-    pub(crate) role: AgentRole,
-    /// The task this agent was given. The fleet's table does not show
-    /// it; the value carries it so a frontend that wants it can read it
-    /// without asking the fleet to remember a second copy.
-    #[allow(dead_code)]
-    pub(crate) task: String,
-    /// The lifecycle state, owned by `core::turn`.
-    pub(crate) lifecycle: Turn,
-    /// What the agent produced, once it is done.
-    pub(crate) report: Option<String>,
-    /// The tools it called, in order.
-    pub(crate) tools_used: Vec<String>,
-    /// What it spent.
-    #[allow(dead_code)] // per-worker cost accounting is a named follow-up
-    pub(crate) usage: Usage,
+fn ms(t: Instant) -> u64 {
+    t.elapsed().as_millis() as u64
 }
 
 impl Agent {
-    /// A fresh agent: an identity, a name, a role, a task, and a lifecycle
-    /// that has not started yet. The main agent is the one the human talks
-    /// to; a worker is the one the fleet spawns.
-    pub(crate) fn new(
-        id: AgentId,
-        name: String,
-        role: AgentRole,
-        task: String,
-        lifecycle: Turn,
-    ) -> Self {
-        Self {
-            id,
-            name,
-            role,
-            task,
-            lifecycle,
-            report: None,
-            tools_used: Vec::new(),
-            usage: Usage::default(),
+    pub fn new(root: &Path, config: &ModelConfig) -> Result<Self> {
+        let workspace = Workspace::new(root)?;
+        let mut system = prompt::SYSTEM.to_string();
+        let instructions = workspace
+            .instructions()
+            .map_err(|e| Error::Msg(format!("AGENTS.md: {e}")))?;
+        if !instructions.is_empty() {
+            system.push_str("\n\nProject instructions (AGENTS.md)\n");
+            system.push_str(&instructions)
+        }
+        Ok(Self {
+            config: config.clone(),
+            system,
+            context: Context::default(),
+            workspace: Arc::new(std::sync::Mutex::new(workspace)),
+        })
+    }
+    pub fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+    pub fn prompt_id(&self) -> String {
+        crate::digest(self.system.as_bytes())
+    }
+    pub fn restore(&mut self, records: &[Record]) -> Result<bool> {
+        self.context = Context::default();
+        for r in records {
+            self.context.apply(r)?
+        }
+        self.workspace.lock().unwrap().clear_reads();
+        Ok(self.context.recover())
+    }
+
+    pub async fn run(
+        &mut self,
+        input: &str,
+        mode: &str,
+        token: &CancelToken,
+        show: &Show<'_>,
+        write: &mut WriteRecord<'_>,
+    ) -> Result<String> {
+        let started = Instant::now();
+        let start = Record::RunStart {
+            input: input.into(),
+            mode: mode.into(),
+        };
+        write(&start)?;
+        self.context.apply(&start)?;
+        let mut steps = 0;
+        let result = self.run_steps(&mut steps, token, show, write).await;
+        let status = match &result {
+            Ok(_) => Status::Completed,
+            Err(Error::Interrupted) => Status::Cancelled,
+            Err(Error::MaxTurns) => Status::MaxTurns,
+            Err(_) => Status::Failed,
+        };
+        write(&Record::RunEnd {
+            status,
+            steps,
+            duration_ms: ms(started),
+            error: result.as_ref().err().map(ToString::to_string),
+        })?;
+        result
+    }
+
+    async fn run_steps(
+        &mut self,
+        steps: &mut u32,
+        token: &CancelToken,
+        show: &Show<'_>,
+        write: &mut WriteRecord<'_>,
+    ) -> Result<String> {
+        for step in 1..=self.config.max_turns {
+            if token.is_cancelled() {
+                return Err(Error::Interrupted);
+            }
+            *steps = step;
+            let response = self.request(step, token, show, write).await?;
+            if response.stop_reason == "max_tokens" {
+                self.context.recover();
+                return Err(Error::Msg("model output truncated at max_tokens".into()));
+            }
+            let calls: Vec<_> = response
+                .content
+                .iter()
+                .filter(|v| v["type"] == "tool_use")
+                .collect();
+            if calls.is_empty() {
+                let text = response
+                    .content
+                    .iter()
+                    .filter_map(|v| v["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.is_empty() {
+                    return Err(Error::Msg("empty model answer".into()));
+                }
+                return Ok(text);
+            }
+            for call in calls {
+                self.execute(step, call, token, show, write).await?;
+            }
+            if token.is_cancelled() {
+                return Err(Error::Interrupted);
+            }
+        }
+        Err(Error::MaxTurns)
+    }
+
+    async fn request(
+        &mut self,
+        step: u32,
+        token: &CancelToken,
+        show: &Show<'_>,
+        write: &mut WriteRecord<'_>,
+    ) -> Result<anthropic::Response> {
+        while let Some(trim) = self
+            .context
+            .trim((self.config.context_size as usize).saturating_mul(3))
+        {
+            write(&trim)?;
+            self.context.apply(&trim)?;
+            show(Msg::Note {
+                sev: crate::Sev::Warn,
+                text: "Trimmed earlier messages to fit context".into(),
+            });
+        }
+        let messages = &self.context.messages;
+        let mut body = anthropic::body(&self.config, &self.system, messages);
+        body["tools"] = Value::Array(tools::schemas());
+        let bytes = Arc::new(serde_json::to_vec(&body)?);
+        let mut attempt = 1;
+        loop {
+            write(&Record::Request {
+                step,
+                attempt,
+                messages: messages.len(),
+                input_bytes: bytes.len(),
+            })?;
+            let start = Instant::now();
+            let result = anthropic::request(&self.config, bytes.clone(), token, show).await;
+            show(Msg::Done);
+            match result {
+                Ok(r) => {
+                    let event = Record::Response {
+                        step,
+                        attempt,
+                        duration_ms: ms(start),
+                        content: r.content.clone(),
+                        usage: r.usage.clone(),
+                        stop_reason: r.stop_reason.clone(),
+                    };
+                    self.context.apply(&event)?;
+                    write(&event)?;
+                    return Ok(r);
+                }
+                Err((e, retry)) => {
+                    write(&Record::RequestError {
+                        step,
+                        attempt,
+                        duration_ms: ms(start),
+                        error: e.to_string(),
+                    })?;
+                    if !retry || attempt >= 3 {
+                        return Err(e);
+                    }
+                    tokio::select! {
+                        _=token.cancelled()=>return Err(Error::Interrupted),
+                        _=tokio::time::sleep(std::time::Duration::from_millis(250*attempt as u64))=>()
+                    }
+                    attempt += 1;
+                }
+            }
         }
     }
-
-    /// The main agent: the conversation the human is talking to. Its id is
-    /// [`AgentId::MAIN`], its name is "main", and it starts queued.
-    pub(crate) fn main(task: &str) -> Self {
-        Self::new(
-            AgentId::MAIN,
-            "main".to_string(),
-            AgentRole::Main,
-            task.to_string(),
-            Turn::new(0),
-        )
-    }
-
-    /// Where the agent is in its lifecycle.
-    pub(crate) fn state(&self) -> TurnState {
-        self.lifecycle.state
-    }
-
-    /// When the agent started, if it has. Wall-clock seconds, so they
-    /// say *when* and not *how long* — the elapsed time is a duration,
-    /// and the fleet measures it with a clock of its own.
-    #[allow(dead_code)] // the frontends keep their own clock for the elapsed time
-    pub(crate) fn started_at(&self) -> Option<u64> {
-        self.lifecycle.started_at
-    }
-
-    /// When the agent ended, if it has.
-    #[allow(dead_code)] // the frontends keep their own clock for the elapsed time
-    pub(crate) fn ended_at(&self) -> Option<u64> {
-        self.lifecycle.ended_at
-    }
-}
-
-// ---- tests -----------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_main_agent_starts_queued_with_its_task_and_no_report() {
-        let agent = Agent::main("count the files");
-        assert_eq!(agent.id, AgentId::MAIN);
-        assert_eq!(agent.name, "main");
-        assert_eq!(agent.role, AgentRole::Main);
-        assert_eq!(agent.task, "count the files");
-        assert_eq!(agent.state(), TurnState::Queued);
-        assert!(agent.report.is_none());
-        assert!(agent.tools_used.is_empty());
-        assert_eq!(agent.usage, Usage::default());
-        assert!(agent.started_at().is_none() && agent.ended_at().is_none());
-    }
-
-    #[test]
-    fn the_agent_reads_its_lifecycle_through_the_turn_it_owns() {
-        let mut agent = Agent::main("go");
-        agent
-            .lifecycle
-            .transition(TurnState::InProgress, None)
-            .unwrap();
-        assert_eq!(agent.state(), TurnState::InProgress);
-        assert_eq!(agent.started_at(), agent.lifecycle.started_at);
-        agent.lifecycle.finish(crate::core::turn::TurnOutcome::Completed);
-        assert_eq!(agent.state(), TurnState::Completed);
-        assert_eq!(agent.ended_at(), agent.lifecycle.ended_at);
-        assert!(agent.ended_at().is_some());
+    async fn execute(
+        &mut self,
+        step: u32,
+        call: &Value,
+        token: &CancelToken,
+        show: &Show<'_>,
+        write: &mut WriteRecord<'_>,
+    ) -> Result<()> {
+        let id = call["id"]
+            .as_str()
+            .ok_or_else(|| Error::Msg("missing tool id".into()))?
+            .to_owned();
+        let name = call["name"].as_str().unwrap_or_default().to_string();
+        let input = call["input"].clone();
+        let start = Instant::now();
+        let (status, output, change) = if token.is_cancelled() {
+            ("skipped", "cancelled before execution".into(), None)
+        } else {
+            let workspace = self.workspace.clone();
+            let (tool, args, cancel) = (name.clone(), input.clone(), token.clone());
+            // Wait for a definite write result even if cancellation arrives mid-edit.
+            let result = tokio::task::spawn_blocking(move || {
+                workspace.lock().unwrap().call(&tool, &args, &cancel)
+            })
+            .await
+            .map_err(|_| Error::Msg("file operation failed; result unknown".into()))?;
+            match result {
+                Ok((out, change)) => ("ok", out, change),
+                Err(e) => ("error", e, None),
+            }
+        };
+        let event = Record::ToolResult {
+            step,
+            id,
+            status: status.into(),
+            duration_ms: ms(start),
+            output: output.clone(),
+            change,
+        };
+        write(&event)?;
+        self.context.apply(&event)?;
+        let summary = input["pattern"]
+            .as_str()
+            .or_else(|| input["path"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        let summary = if status == "ok" {
+            summary
+        } else {
+            format!("{summary} ({status})")
+        };
+        show(Msg::Tool {
+            name,
+            summary,
+            output,
+        });
+        Ok(())
     }
 }
