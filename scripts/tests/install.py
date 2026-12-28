@@ -131,6 +131,9 @@ def check():
             sums.write_bytes(invalid)
             install(ok=False)
         sums.write_bytes(data)
+        asset.unlink()
+        install(ok=False)
+        assert exe.read_bytes() == original
         asset.write_bytes(b"corrupt")
         install(ok=False)
         assert exe.read_bytes() == original and config.read_bytes() == saved
@@ -152,6 +155,10 @@ with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(
     config = root / ".jingwei/settings.json"
     env = dict(os.environ, HOME=str(root), USERPROFILE=str(root), LOCALAPPDATA=str(root),
                TEST_URL=url, TEST_SECRET=secret, TEST_KEY="Software\\JingweiTest-" + root.parent.name)
+    # Let each PowerShell edition discover its own built-in modules.
+    for name in list(env):
+        if name.lower() == "psmodulepath":
+            del env[name]
     try:
         check()
     finally:

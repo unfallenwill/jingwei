@@ -1,11 +1,14 @@
 & {
     $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
     $tag = '@TAG@'
     $base = "https://github.com/unfallenwill/jingwei/releases/download/$tag"
     $bin = Join-Path $env:LOCALAPPDATA 'Programs\jingwei'
     $exe = Join-Path $bin 'jingwei.exe'
     $config = Join-Path $env:USERPROFILE '.jingwei\settings.json'
-    $cpu = $env:PROCESSOR_ARCHITEW6432
+    # The machine environment reports the native CPU even in an emulated shell.
+    $cpu = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE', 'Machine')
+    if (!$cpu) { $cpu = $env:PROCESSOR_ARCHITEW6432 }
     if (!$cpu) { $cpu = $env:PROCESSOR_ARCHITECTURE }
     $arch = switch ($cpu) {
         AMD64 { 'x86_64' }
@@ -23,7 +26,11 @@
         if ($name -eq 'SHA256SUMS') { return }
         $lines = @(Get-Content -LiteralPath (Join-Path $tmp 'SHA256SUMS') -Encoding UTF8 |
             Where-Object { $_ -cmatch ('^[0-9a-f]{64}  ' + [regex]::Escape($name) + '$') })
-        if ($lines.Count -ne 1 -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $lines[0].Substring(0,64)) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $hash = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($file))).Replace('-', '')
+        } finally { $sha.Dispose() }
+        if ($lines.Count -ne 1 -or $hash -ne $lines[0].Substring(0,64)) {
             throw "SHA-256 mismatch: $name"
         }
     }

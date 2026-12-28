@@ -44,6 +44,11 @@ impl Fixture {
                     assert!(start.elapsed() < Duration::from_secs(8), "missing request");
                     thread::sleep(Duration::from_millis(5))
                 };
+                // Windows and macOS can inherit nonblocking mode from the listener.
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(8)))
+                    .unwrap();
                 let mut input = BufReader::new(&socket);
                 let mut len = 0;
                 let mut headers = String::new();
@@ -351,6 +356,10 @@ fn sigint_during_request_closes_the_run_and_returns_130() {
         assert!(start.elapsed() < Duration::from_secs(5));
         thread::sleep(Duration::from_millis(5))
     };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     stream.read_exact(&mut [0; 4]).unwrap();
     // The child is alive and has entered the request. No timing sleeps.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);

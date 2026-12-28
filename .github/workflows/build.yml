@@ -29,7 +29,7 @@ jobs:
           - { runner: ubuntu-22.04, asset: jingwei-linux-x86_64 }
           - { runner: ubuntu-22.04-arm, asset: jingwei-linux-aarch64 }
           - { runner: macos-15-intel, asset: jingwei-macos-x86_64 }
-          - { runner: macos-15, asset: jingwei-macos-aarch64 }
+          - { runner: macos-26, asset: jingwei-macos-aarch64 }
           - { runner: windows-2022, asset: jingwei-windows-x86_64.exe }
           - { runner: windows-11-arm, asset: jingwei-windows-aarch64.exe }
     runs-on: ${{ matrix.runner }}
@@ -50,6 +50,10 @@ jobs:
       - name: Verify executable and stage installer test
         shell: bash
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/package.py ${{ inputs.release && 'release' || 'debug' }} ${{ matrix.asset }}
+      - name: Report Linux runtime requirements
+        if: runner.os == 'Linux' && inputs.release
+        run: |
+          readelf --version-info target/release/jingwei | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
       - if: runner.os != 'Windows'
         run: python3 scripts/tests/install.py
       - if: runner.os == 'Windows'
