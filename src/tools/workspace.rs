@@ -49,6 +49,14 @@ impl Workspace {
         })
     }
 
+    // Keep model-facing paths consistent across Glob, Grep, Read and Edit.
+    pub(super) fn label(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root)
+            .unwrap()
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/")
+    }
+
     // Validate every existing component, including the parent of a new file.
     // A broken symlink is never a missing directory.
     pub(super) fn resolve(&self, name: &str, create: bool) -> Result<PathBuf> {
@@ -99,12 +107,7 @@ impl Workspace {
             .seen
             .get(path)
             .and_then(Option::as_ref)
-            .ok_or_else(|| {
-                format!(
-                    "Read {} before editing.",
-                    path.strip_prefix(&self.root).unwrap().display()
-                )
-            })?;
+            .ok_or_else(|| format!("Read {} before editing.", self.label(path)))?;
         if *seen != digest(bytes) {
             return Err("File changed since the last Read. Read it again before editing.".into());
         }

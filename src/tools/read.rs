@@ -117,11 +117,7 @@ impl Workspace {
                 ));
             }
         }
-        let rel = path
-            .strip_prefix(&self.root)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let rel = self.label(&path);
         self.note(path, hash);
         Ok((out, rel))
     }

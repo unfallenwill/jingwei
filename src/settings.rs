@@ -403,7 +403,11 @@ mod tests {
             ("/providers/main/models/YOUR_MODEL/context_size", json!(0)),
         ] {
             let mut v = base.clone();
-            *v.pointer_mut(path).unwrap() = value;
+            if path.matches('/').count() == 1 {
+                v[&path[1..]] = value;
+            } else {
+                *v.pointer_mut(path).unwrap() = value;
+            }
             let err = load(&v).err().unwrap().to_string();
             assert!(!err.contains("YOUR_API_KEY"), "{path}");
         }
@@ -414,6 +418,7 @@ mod tests {
             json!({"low":123}),
         ] {
             let mut v = base.clone();
+            v["default_effort"] = json!("high");
             v["providers"]["main"]["models"]["YOUR_MODEL"]["thinking_level_map"] = map;
             assert!(load(&v).is_err())
         }

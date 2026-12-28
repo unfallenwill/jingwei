@@ -9,3 +9,4 @@
 # per-developer env keys. Each dev fills in their own; secrets stay out
 # of the repo. Use .mcp.json.example if you want a tracked template.
 .mcp.json
+/dist/

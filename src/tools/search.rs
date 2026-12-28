@@ -138,7 +138,7 @@ impl Workspace {
             if !matcher.is_match(rel) {
                 continue;
             }
-            let label = path.strip_prefix(&self.root).unwrap().display().to_string();
+            let label = self.label(path);
             let Some(re) = &regex else {
                 if !results.add(&label) {
                     break;

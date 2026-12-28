@@ -10,7 +10,7 @@ impl Workspace {
     pub(super) fn edit(&mut self, v: &Value) -> Result<(String, Option<Value>)> {
         let path = self.resolve(string(v, "path")?, true)?;
         let (old, new) = (string(v, "old")?, string(v, "new")?);
-        let label = path.strip_prefix(&self.root).unwrap().to_string_lossy();
+        let label = self.label(&path);
         let existing = path.try_exists().map_err(|e| e.to_string())?;
         let (before, updated, line) = if existing {
             if path.metadata().map_err(|e| e.to_string())?.len() > FILE_LIMIT {
