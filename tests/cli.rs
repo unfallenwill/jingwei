@@ -593,3 +593,84 @@ fn tui_keeps_status_at_bottom_and_submits_only_explicit_commands() {
         assert_ne!(flags.assume_init().c_lflag & libc::ICANON, 0);
     }
 }
+
+#[test]
+fn grep_location_flows_through_read_and_edit_recovery_into_trace() {
+    let f = Fixture::new(
+        vec![
+            reply(json!([call(
+                "g",
+                "Grep",
+                json!({"pattern":"target","path":"lib.rs"})
+            )])),
+            reply(json!([call(
+                "r",
+                "Read",
+                json!({"path":"lib.rs","around":287,"limit":3})
+            )])),
+            reply(json!([call(
+                "a",
+                "Edit",
+                json!({"path":"lib.rs","old":"target","new":"updated"})
+            )])),
+            reply(json!([call(
+                "e",
+                "Edit",
+                json!({"path":"lib.rs","old":"target one","new":"updated one"})
+            )])),
+            reply(json!([call(
+                "v",
+                "Read",
+                json!({"path":"lib.rs","offset":287,"limit":1})
+            )])),
+            answer(),
+        ],
+        8,
+    );
+    let path = f.root.path().join("lib.rs");
+    let prefix = "padding\n".repeat(286);
+    fs::write(&path, format!("{prefix}target one\ntarget two\nlast")).unwrap();
+    let out = f.cmd().arg("change").output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"done\n");
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!("{prefix}updated one\ntarget two\nlast")
+    );
+    let log = f.rows();
+    let requests = f.requests.join().unwrap();
+    let schema = &requests[0]["tools"][1]["input_schema"]["properties"];
+    assert_eq!(schema["around"]["minimum"], 1);
+    assert_eq!(schema["byte_offset"]["minimum"], 0);
+    assert_eq!(schema["limit"]["maximum"], 2000);
+    let results: Vec<_> = log.iter().filter(|r| r["type"] == "tool_result").collect();
+    assert_eq!(results.len(), 5);
+    for (i, r) in results.iter().enumerate() {
+        let delivered = &requests[i + 1]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"][0];
+        assert_eq!(delivered["content"], r["output"]);
+        assert_eq!(delivered["is_error"], i == 2);
+    }
+    assert_eq!(
+        results[0]["output"],
+        "lib.rs:287:target one\nlib.rs:288:target two\n"
+    );
+    assert_eq!(
+        results[1]["output"],
+        "[Lines 286-288. Target: 287.]\n\npadding\ntarget one\ntarget two\n"
+    );
+    assert!(results[2]["output"]
+        .as_str()
+        .unwrap()
+        .contains("lines 287, 288"));
+    assert_eq!(results[3]["output"], "Updated lib.rs at line 287.");
+    assert_eq!(results[3]["change"]["line"], 287);
+    assert_eq!(results[4]["output"], "updated one\n");
+}

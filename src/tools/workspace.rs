@@ -37,7 +37,8 @@ impl std::fmt::Display for Failure {
 pub(super) type Result<T> = std::result::Result<T, Failure>;
 pub(crate) struct Workspace {
     pub(super) root: PathBuf,
-    seen: HashMap<PathBuf, String>,
+    // A read-only observation guards against recreating a deleted file but cannot authorize an edit.
+    seen: HashMap<PathBuf, Option<String>>,
 }
 
 impl Workspace {
@@ -86,17 +87,26 @@ impl Workspace {
     pub fn clear_reads(&mut self) {
         self.seen.clear()
     }
-    pub(super) fn note(&mut self, path: PathBuf, bytes: &[u8]) {
-        self.seen.insert(path, digest(bytes));
+    pub(super) fn note(&mut self, path: PathBuf, hash: Option<String>) {
+        self.seen.insert(path, hash);
     }
     pub(super) fn was_read(&self, path: &Path) -> bool {
         self.seen.contains_key(path)
     }
 
     pub(super) fn check(&self, path: &Path, bytes: &[u8]) -> Result<String> {
-        let seen = self.seen.get(path).ok_or("use Read before Edit")?;
+        let seen = self
+            .seen
+            .get(path)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| {
+                format!(
+                    "Read {} before editing.",
+                    path.strip_prefix(&self.root).unwrap().display()
+                )
+            })?;
         if *seen != digest(bytes) {
-            return Err("file changed on disk; Read again".into());
+            return Err("File changed since the last Read. Read it again before editing.".into());
         }
         Ok(seen.clone())
     }

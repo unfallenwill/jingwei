@@ -1,26 +1,33 @@
 mod edit;
+mod read;
 mod search;
+mod text;
 mod workspace;
 
 use crate::CancelToken;
 use serde_json::{json, Value};
+use workspace::Result;
 pub(crate) use workspace::Workspace;
-use workspace::{text, Result};
 
-const LIMIT: usize = 50_000;
 pub(crate) fn schemas() -> Vec<Value> {
+    use read::{MAX_READ_LINES, READ_BYTES, READ_LINES};
     let string = json!({"type":"string"});
-    let positive = json!({"type":"integer","minimum":1});
-    let tool = |name: &str, desc: &str, props: Value, required: &[&str]| {
-        json!({
-            "name":name,"description":desc,"input_schema":{"type":"object","properties":props,"required":required,"additionalProperties":false}
-        })
-    };
+    let position = |desc: &str| json!({"type":"integer","minimum":1,"description":desc});
+    let search_offset =
+        position("First result to return (1-based). Copy from the continuation hint.");
+    let tool = |name: &str, desc: &str, props: Value, required: &[&str]| json!({"name":name,"description":desc,"input_schema":{"type":"object","properties":props,"required":required,"additionalProperties":false}});
     vec![
-        tool("Glob","List files matching a glob relative to path (default .), e.g. **/*.rs.",json!({"pattern":string,"path":string}),&["pattern"]),
-        tool("Read","Read UTF-8 text before editing. Optional 1-based line offset and line count limit.",json!({"path":string,"offset":positive,"limit":positive}),&["path"]),
-        tool("Edit","Replace one unique exact old with new after Read. Use empty old only to create a file or fill a previously read empty file.",json!({"path":string,"old":string,"new":string}),&["path","old","new"]),
-        tool("Grep","Search text by Rust regex under path (default .), optionally filtered by glob. Returns path:line:text.",json!({"pattern":string,"path":string,"glob":string}),&["pattern"])
+        tool("Glob","Find files by glob relative to path (default .), e.g. **/*.rs. Returns workspace-relative paths in stable order.",
+             json!({"pattern":string,"path":string,"offset":search_offset}),&["pattern"]),
+        tool("Read",&format!("Read UTF-8 text. Use around for a Grep hit or offset and limit for a range. Defaults to {READ_LINES} lines, capped at {} KiB.",READ_BYTES/1024),
+             json!({"path":string,"around":position("Center on this 1-based line. Omit offset and byte_offset."),
+                "offset":position("First line to return (1-based). Omit around."),
+                "limit":{"type":"integer","minimum":1,"maximum":MAX_READ_LINES,"description":"Number of lines to read."},
+                "byte_offset":{"type":"integer","minimum":0,"description":"Only with offset. Copy this zero-based byte position from a long-line continuation hint."}}),&["path"]),
+        tool("Edit","Replace one unique exact occurrence of old with new. Read existing files first and preserve whitespace. Use empty old to create a file or fill a previously read empty file. Use empty new to delete matched text.",
+             json!({"path":string,"old":string,"new":string}),&["path","old","new"]),
+        tool("Grep","Search text by Rust regex under path, optionally filtered by glob. Returns path:line:text. Use Read with around set to a matching line.",
+             json!({"pattern":string,"path":string,"glob":string,"offset":search_offset}),&["pattern"])
     ]
 }
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -45,47 +52,35 @@ impl Workspace {
             .find(|t| t["name"] == name)
             .ok_or_else(|| format!("unknown tool {name}"))?;
         for (key, value) in input.as_object().ok_or("expected object")? {
-            match tool["input_schema"]["properties"][key]["type"].as_str() {
+            let prop = &tool["input_schema"]["properties"][key];
+            match prop["type"].as_str() {
                 Some("string") if value.is_string() => (),
-                Some("integer") if value.as_u64().is_some_and(|v| v > 0) => (),
+                Some("integer") => {
+                    let min = prop["minimum"].as_u64().unwrap();
+                    let max = prop["maximum"].as_u64();
+                    if !value
+                        .as_u64()
+                        .is_some_and(|v| v >= min && max.is_none_or(|m| v <= m))
+                    {
+                        let range = max
+                            .map_or_else(|| format!(">= {min}"), |m| format!("from {min} to {m}"));
+                        return Err(format!("{key} must be an integer {range}").into());
+                    }
+                }
                 _ => return Err(format!("invalid argument {key}").into()),
             }
         }
         let out = match name {
-            "Read" => return self.read(input).map(|(s, path)| (s, None, Some(path))),
+            "Read" => {
+                return self
+                    .read(input, cancel)
+                    .map(|(s, path)| (s, None, Some(path)))
+            }
             "Glob" | "Grep" => self.search(name, input, cancel)?,
             "Edit" => return self.edit(input).map(|(s, c)| (s, c, None)),
             _ => return Err("unknown tool".into()),
         };
         Ok((out, None, None))
-    }
-
-    fn read(&mut self, v: &Value) -> Result<(String, String)> {
-        let path = self.resolve(string(v, "path")?, false)?;
-        let src = text(&path)?;
-        let offset = v["offset"].as_u64().unwrap_or(1) - 1;
-        let count = v["limit"].as_u64().unwrap_or(u64::MAX);
-        let mut out = String::new();
-        for (n, line) in src.split_inclusive('\n').enumerate().skip(offset as usize) {
-            if n as u64 - offset >= count || out.len() + line.len() > LIMIT {
-                if out.is_empty() {
-                    out.push_str(&line[..line.floor_char_boundary(LIMIT.min(line.len()))]);
-                }
-                out.push_str(&format!("\n[truncated at line {}]", n + 1));
-                break;
-            }
-            out.push_str(line);
-        }
-        if !src.is_empty() && out.is_empty() {
-            return Err("offset beyond end of file".into());
-        }
-        let rel = path
-            .strip_prefix(&self.root)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        self.note(path, src.as_bytes());
-        Ok((out, rel))
     }
 }
 
@@ -182,13 +177,13 @@ mod tests {
         );
         assert_eq!(
             call(&mut ws, "Grep", json!({"pattern":"absent"})).unwrap(),
-            "no matches"
+            "No matches."
         );
         assert!(call(&mut ws, "Grep", json!({"pattern":"("})).is_err());
         fs::write(dir.path().join("big"), "xxx\n".repeat(501)).unwrap();
         assert!(call(&mut ws, "Grep", json!({"pattern":"x","path":"big"}))
             .unwrap()
-            .contains("truncated"));
+            .contains("offset=101"));
         let token = CancelToken::new();
         token.cancel();
         assert!(ws.call("Glob", &json!({"pattern":"**"}), &token).is_err());
@@ -216,5 +211,115 @@ mod tests {
             .is_err());
         }
         assert!(!outside.path().join("file.new").exists())
+    }
+    #[test]
+    fn grep_to_read_to_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rs");
+        let src = (1..=600)
+            .map(|i| format!("fn f{i}() {{}}\n"))
+            .collect::<String>();
+        fs::write(&path, &src).unwrap();
+        let mut ws = Workspace::new(dir.path()).unwrap();
+        let page = call(&mut ws, "Read", json!({"path":"a.rs"})).unwrap();
+        assert!(page.contains("offset=201") && !page.contains("fn f201()"));
+        let hit = call(&mut ws, "Grep", json!({"pattern":"fn f287"})).unwrap();
+        let mut parts = hit.trim_end().splitn(3, ':');
+        let file = parts.next().unwrap();
+        let line = parts.next().unwrap().parse::<u64>().unwrap();
+        let old = parts.next().unwrap();
+        let page = call(&mut ws, "Read", json!({"path":file,"around":line})).unwrap();
+        assert!(page.starts_with("[Lines 187-386. Target: 287.]") && page.contains(old));
+        assert!(page.contains("offset=387"));
+        let edit = json!({"path":file,"old":old,"new":"fn replaced() {}"});
+        fs::write(&path, format!("{src}// external\n")).unwrap();
+        assert!(call(&mut ws, "Edit", edit.clone())
+            .unwrap_err()
+            .text
+            .contains("changed"));
+        call(&mut ws, "Read", json!({"path":file,"around":line})).unwrap();
+        assert_eq!(
+            call(&mut ws, "Edit", edit).unwrap(),
+            "Updated a.rs at line 287."
+        );
+        assert_eq!(
+            call(&mut ws, "Read", json!({"path":file,"offset":287,"limit":1})).unwrap(),
+            "fn replaced() {}\n"
+        );
+    }
+    #[test]
+    fn huge_files_can_be_inspected_but_not_edited() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(d.path()).unwrap();
+        let p = d.path().join("data");
+        let mut f = fs::File::create(&p).unwrap();
+        use std::io::Write;
+        f.write_all(&b"test\n".repeat(14000)).unwrap();
+        f.set_len(100 * 1024 * 1024).unwrap();
+        let page = call(&mut ws, "Read", json!({"path":"data","limit":2})).unwrap();
+        assert!(page.contains("Read-only") && page.contains("test\ntest\n"));
+        assert!(ws.was_read(&p));
+        assert!(call(
+            &mut ws,
+            "Edit",
+            json!({"path":"data","old":"test","new":"x"})
+        )
+        .unwrap_err()
+        .text
+        .contains("8 MiB"));
+        assert!(
+            call(&mut ws, "Grep", json!({"path":"data","pattern":"test"}))
+                .unwrap()
+                .contains("offset=101")
+        );
+        assert!(call(&mut ws, "Grep", json!({"pattern":"test"}))
+            .unwrap()
+            .contains("oversized"));
+        drop(f);
+        fs::remove_file(&p).unwrap();
+        assert!(call(
+            &mut ws,
+            "Edit",
+            json!({"path":"data","old":"","new":"replacement"})
+        )
+        .is_err());
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn edit_reports_ambiguous_lines_and_never_rewrites_identical_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(dir.path()).unwrap();
+        let path = dir.path().join("x");
+        let create = json!({"path":"x","old":"","new":"a\naaa\naa\nunique"});
+        assert_eq!(call(&mut ws, "Edit", create).unwrap(), "Created x.");
+        let err = call(&mut ws, "Edit", json!({"path":"x","old":"aa","new":"b"})).unwrap_err();
+        assert!(err.text.contains("3 matches at lines 2, 2, 3"));
+        let file = fs::File::open(&path).unwrap();
+        let (msg, change, _) = ws
+            .call(
+                "Edit",
+                &json!({"path":"x","old":"unique","new":"unique"}),
+                &CancelToken::new(),
+            )
+            .unwrap();
+        assert!(msg.contains("identical") && change.is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                file.metadata().unwrap().ino(),
+                path.metadata().unwrap().ino()
+            );
+        }
+        drop(file);
+        assert!(call(
+            &mut ws,
+            "Edit",
+            json!({"path":"x","old":"absent","new":"b"})
+        )
+        .unwrap_err()
+        .text
+        .contains("whitespace"));
     }
 }
