@@ -258,7 +258,7 @@ mod tests {
         f.set_len(100 * 1024 * 1024).unwrap();
         let page = call(&mut ws, "Read", json!({"path":"data","limit":2})).unwrap();
         assert!(page.contains("Read-only") && page.contains("test\ntest\n"));
-        assert!(ws.was_read(&p));
+        assert!(ws.was_read(&p.canonicalize().unwrap()));
         assert!(call(
             &mut ws,
             "Edit",

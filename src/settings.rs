@@ -389,7 +389,10 @@ mod tests {
 
     #[test]
     fn invalid_settings_are_rejected_without_echoing_credentials() {
-        let base: Value = serde_json::from_str(include_str!("../settings.example.json")).unwrap();
+        let mut base: Value =
+            serde_json::from_str(include_str!("../settings.example.json")).unwrap();
+        base["default_effort"] = json!("high");
+        base["max_turns"] = json!(100);
         for (path, value) in [
             ("/default_model", json!("other/m")),
             ("/default_effort", json!("YOUR_API_KEY")),
@@ -403,11 +406,7 @@ mod tests {
             ("/providers/main/models/YOUR_MODEL/context_size", json!(0)),
         ] {
             let mut v = base.clone();
-            if path.matches('/').count() == 1 {
-                v[&path[1..]] = value;
-            } else {
-                *v.pointer_mut(path).unwrap() = value;
-            }
+            *v.pointer_mut(path).unwrap() = value;
             let err = load(&v).err().unwrap().to_string();
             assert!(!err.contains("YOUR_API_KEY"), "{path}");
         }
@@ -418,7 +417,6 @@ mod tests {
             json!({"low":123}),
         ] {
             let mut v = base.clone();
-            v["default_effort"] = json!("high");
             v["providers"]["main"]["models"]["YOUR_MODEL"]["thinking_level_map"] = map;
             assert!(load(&v).is_err())
         }

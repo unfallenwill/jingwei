@@ -207,6 +207,7 @@ mod tests {
         let path = tmp.path().join("settings.json");
         let mut value: serde_json::Value =
             serde_json::from_str(include_str!("../../settings.example.json")).unwrap();
+        value["default_effort"] = serde_json::json!("high");
         value["providers"]["other"] = value["providers"]["main"].clone();
         let original = value.to_string();
         std::fs::write(&path, &original).unwrap();

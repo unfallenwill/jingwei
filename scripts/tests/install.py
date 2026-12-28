@@ -49,10 +49,12 @@ def install(interactive=False, ok=True):
     name = "install.ps1" if windows else "install.sh"
     script = (dist / name).read_text().replace(
         "https://github.com/unfallenwill/jingwei/releases/download/$tag", url)
+    assert url in script and "releases/download" not in script
     if windows:
         # Redirect only persistent PATH writes into an isolated test key.
         script = script.replace("::CurrentUser.CreateSubKey('Environment')",
                                 "::CurrentUser.CreateSubKey($env:TEST_KEY)")
+        assert "::CurrentUser.CreateSubKey($env:TEST_KEY)" in script
         if interactive:
             script = script.replace("![Environment]::UserInteractive -or [Console]::IsInputRedirected", "$false")
             script = """
@@ -112,7 +114,7 @@ def check():
     install(interactive=True)
     saved = config.read_bytes()
     assert json.loads(saved)["providers"]["main"]["api_key"] == secret
-    (root / "a.txt").write_text("before\r\n", newline="")
+    (root / "a.txt").write_bytes(b"before\r\n")
     assert run([exe, "change file"]) == b"done"
     assert not actions and (root / "a.txt").read_bytes() == b"after\r\n"
     assert run([exe, "--list"])

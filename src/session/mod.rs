@@ -3,7 +3,7 @@ use crate::{digest, Error, ModelConfig, Record, Redactor, Result};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -157,9 +157,9 @@ impl Session {
         p: &ModelConfig,
         prompt: &str,
     ) -> Result<(Self, Vec<Entry>, bool)> {
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .read(true)
-            .append(true)
+            .write(true)
             .open(path_for(dir, id)?)?;
         file.try_lock()
             .map_err(|_| Error::Msg("session already in use".into()))?;
@@ -209,6 +209,9 @@ impl Session {
             let entry: Entry = serde_json::from_value(row)?;
             records.push(entry);
         }
+        // Windows requires write access to truncate a torn final record.
+        // With the exclusive lock held, resume writes at the repaired EOF.
+        file.seek(SeekFrom::End(0))?;
         incomplete |= records
             .last()
             .is_some_and(|r| !matches!(r.record, Record::RunEnd { .. }));

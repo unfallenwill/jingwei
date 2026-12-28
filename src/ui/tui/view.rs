@@ -27,7 +27,7 @@ fn humanize(n: u64) -> String {
 fn cache_pct(total: &Usage) -> Option<f64> {
     let read = total.context_in();
     (read > 0 && (total.cache_read > 0 || total.cache_write > 0))
-        .then(|| total.cache_read as f64 * 100.0 / read as f64)
+        .then_some(total.cache_read as f64 * 100.0 / read as f64)
 }
 
 /// Drop the leftmost segment first. The context gauge survives longest.
