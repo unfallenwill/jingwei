@@ -27,6 +27,11 @@ flowchart TD
     anthropic --> stream
     tools --> workspace
     tools --> search
+    tools --> read
+    read --> workspace
+    read --> text
+    search --> text
+    text --> workspace
     tools --> edit
     edit --> workspace
     search --> workspace
