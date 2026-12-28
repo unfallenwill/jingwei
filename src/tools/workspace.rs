@@ -6,7 +6,35 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub(super) type Result<T> = std::result::Result<T, String>;
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub text: String,
+    pub kind: Option<&'static str>,
+}
+impl Failure {
+    fn denied(reason: &str) -> Self {
+        Self {
+            text: reason.into(),
+            kind: Some("boundary"),
+        }
+    }
+}
+impl From<String> for Failure {
+    fn from(text: String) -> Self {
+        Self { text, kind: None }
+    }
+}
+impl From<&str> for Failure {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.text.fmt(f)
+    }
+}
+pub(super) type Result<T> = std::result::Result<T, Failure>;
 pub(crate) struct Workspace {
     pub(super) root: PathBuf,
     seen: HashMap<PathBuf, String>,
@@ -32,25 +60,25 @@ impl Workspace {
             match part {
                 Component::CurDir => continue,
                 Component::Normal(name) => current.push(name),
-                _ => return Err("path outside workspace".into()),
+                _ => return Err(Failure::denied("path outside workspace")),
             }
             match current.symlink_metadata() {
                 Ok(m) if m.is_symlink() => {
                     current = current.canonicalize().map_err(|e| e.to_string())?;
                     if !current.starts_with(&self.root) {
-                        return Err("symlink outside workspace".into());
+                        return Err(Failure::denied("symlink outside workspace"));
                     }
                 }
                 Ok(_) => (),
                 Err(e) if create && e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(e.to_string().into()),
             }
         }
         if current
             .components()
             .any(|part| part.as_os_str() == ".jingwei")
         {
-            return Err("private jingwei data".into());
+            return Err(Failure::denied("private jingwei data"));
         }
         Ok(current)
     }

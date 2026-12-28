@@ -1,0 +1,735 @@
+//! Incremental projection of confirmed execution records. Stream previews never
+//! enter terminal scrollback, which cannot be edited after a flush.
+use super::model::{App, Row};
+use crate::{
+    app::Event,
+    ui::{elapsed_str, Sev},
+};
+use jingwei::{Entry, Progress, Record, Status, Usage};
+use serde_json::Value;
+use std::{collections::HashSet, sync::Arc, time::Duration};
+
+#[derive(Clone, Debug)]
+struct File {
+    path: String,
+    first: Option<String>,
+    last: String,
+    edits: usize,
+    continuous: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Summary {
+    reads: HashSet<String>,
+    searches: usize,
+    files: Vec<File>,
+    trimmed: bool,
+    last_answer: Option<usize>,
+    pending_edits: Vec<(String, String)>,
+    retries: u32,
+}
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+impl Summary {
+    fn change(&mut self, c: &Value) {
+        let (Some(path), Some(after)) = (c["path"].as_str(), c["after"].as_str()) else {
+            return;
+        };
+        let before = c["before"].as_str();
+        if before == Some(after) {
+            return;
+        }
+        if let Some(file) = self.files.iter_mut().find(|f| f.path == path) {
+            file.continuous &= before == Some(file.last.as_str());
+            file.last = after.into();
+            file.edits += 1;
+        } else {
+            self.files.push(File {
+                path: path.into(),
+                first: before.map(String::from),
+                last: after.into(),
+                edits: 1,
+                continuous: true,
+            })
+        }
+    }
+    fn changed(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|f| f.continuous && f.first.as_ref() != Some(&f.last))
+            .count()
+    }
+    pub fn stats(&self, live: bool) -> String {
+        let mut s = vec![];
+        if !self.reads.is_empty() {
+            s.push(format!("Read {}", count(self.reads.len(), "file", "files")))
+        }
+        if self.searches > 0 {
+            s.push(count(self.searches, "search", "searches"))
+        }
+        if live && self.changed() > 0 {
+            s.push(format!(
+                "{} changed",
+                count(self.changed(), "file", "files")
+            ))
+        }
+        s.join(" · ")
+    }
+    fn rows(&self, rows: &mut Vec<Row>) {
+        let stats = self.stats(false);
+        if !stats.is_empty() {
+            rows.push(Row::Summary(stats))
+        }
+        for f in &self.files {
+            let (kind, note) = if !f.continuous {
+                ("!", " · external change")
+            } else if f.first.as_ref() == Some(&f.last) {
+                ("↺", " · restored")
+            } else if f.first.is_none() {
+                ("A", "")
+            } else {
+                ("M", "")
+            };
+            rows.push(Row::File(
+                kind.into(),
+                f.path.clone(),
+                format!("{}{note}", count(f.edits, "edit", "edits")),
+            ));
+        }
+        for (_, path) in &self.pending_edits {
+            rows.push(Row::Note(
+                Sev::Warn,
+                format!("! {path} · Edit result unknown"),
+            ))
+        }
+    }
+}
+
+pub fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
+        .collect()
+}
+pub fn text(e: &Entry) -> String {
+    if let Record::Response { content, .. } = &e.record {
+        content
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        String::new()
+    }
+}
+
+pub fn restore(app: &mut App, header: Value, history: Vec<Entry>) {
+    app.status = Default::default();
+    app.trace = Default::default();
+    app.trace.header = header;
+    app.navigation = Default::default();
+    app.summary = Default::default();
+    let Some(last) = history.last().map(|e| e.run_id) else {
+        return;
+    };
+    app.rows.push(Row::Summary(format!(
+        "Resumed · {} previous tasks · Ctrl+O Trace",
+        last
+    )));
+    for e in history {
+        if e.run_id == last {
+            record(app, Arc::new(e), true)
+        } else {
+            if let Record::Response { usage, .. } = &e.record {
+                app.status.turn = Usage::from_value(usage);
+                app.status.total.add(&app.status.turn)
+            }
+            app.trace.push(Arc::new(e))
+        }
+    }
+    if !matches!(
+        app.trace.entries.last().map(|e| &e.record),
+        Some(Record::RunEnd { .. })
+    ) {
+        interrupted(app)
+    }
+}
+pub fn interrupted(app: &mut App) {
+    app.summary.rows(&mut app.rows);
+    app.rows.push(Row::Note(
+        Sev::Warn,
+        "Interrupted · incomplete execution log".into(),
+    ));
+}
+pub fn receive(app: &mut App, event: Event) {
+    match event {
+        Event::Record(e) => record(app, e, false),
+        Event::Progress(p) => {
+            let Some(task) = app.status.task.as_mut() else {
+                return;
+            };
+            match p {
+                Progress::Thinking => task.phase = "Thinking".into(),
+                Progress::Text(t) => {
+                    task.phase = "Responding".into();
+                    task.preview.push_str(&t);
+                }
+                Progress::ToolStarted(id) => {
+                    if let Some(call) = app.trace.call(&id) {
+                        let action = match call["name"].as_str() {
+                            Some("Read") => "Reading",
+                            Some("Edit") => "Editing",
+                            Some("Glob") => "Finding",
+                            Some("Grep") => "Searching",
+                            _ => "Running",
+                        };
+                        let input = &call["input"];
+                        let target = input["pattern"]
+                            .as_str()
+                            .or_else(|| input["path"].as_str())
+                            .unwrap_or("?");
+                        task.phase = format!("{action} {target}");
+                    }
+                }
+                Progress::Retrying { attempt, limit } => {
+                    task.phase = format!("Retrying request {attempt}/{limit}")
+                }
+            }
+        }
+    }
+}
+
+fn record(app: &mut App, e: Arc<Entry>, restoring: bool) {
+    let index = app.trace.entries.len();
+    app.trace.push(e.clone());
+    let s = &mut app.summary;
+    match &e.record {
+        Record::RunStart { input, .. } => {
+            *s = Summary::default();
+            app.rows.push(Row::Task(if restoring {
+                crate::ui::truncate_cols(input.lines().next().unwrap_or(""), 80)
+            } else {
+                input.clone()
+            }));
+        }
+        Record::Request { attempt, .. } => {
+            s.retries = *attempt;
+            s.last_answer = None;
+            if let Some(t) = &mut app.status.task {
+                t.phase = "Waiting for model".into();
+                t.preview.clear()
+            }
+        }
+        Record::Trim { .. } => {
+            if !s.trimmed {
+                app.rows
+                    .push(Row::Note(Sev::Warn, "Earlier context trimmed".into()))
+            }
+            s.trimmed = true;
+        }
+        Record::RequestError { .. } => {
+            if let Some(t) = &mut app.status.task {
+                t.preview.clear()
+            }
+        }
+        Record::Response {
+            content,
+            usage,
+            stop_reason,
+            ..
+        } => {
+            app.status.turn = Usage::from_value(usage);
+            app.status.total.add(&app.status.turn);
+            let mut tools = false;
+            for call in content.iter().filter(|b| b["type"] == "tool_use") {
+                tools = true;
+                if call["name"] == "Edit" && stop_reason != "max_tokens" {
+                    s.pending_edits.push((
+                        call["id"].as_str().unwrap_or_default().into(),
+                        call["input"]["path"].as_str().unwrap_or("?").into(),
+                    ))
+                }
+            }
+            if !tools {
+                s.last_answer = Some(index)
+            }
+            if let Some(t) = &mut app.status.task {
+                t.preview.clear();
+                if content.iter().any(|b| b["text"].is_string()) {
+                    t.comment = Some(index)
+                }
+            }
+        }
+        Record::ToolResult {
+            id,
+            status,
+            output,
+            change,
+            read_path,
+            error_kind,
+            ..
+        } => {
+            let Some(call) = app.trace.call(id) else {
+                return;
+            };
+            let name = call["name"].as_str().unwrap_or_default();
+            if error_kind.as_deref() != Some("unknown") {
+                s.pending_edits.retain(|(k, _)| k != id)
+            }
+            if status == "ok" {
+                match name {
+                    "Read" => {
+                        if let Some(path) = read_path
+                            .as_deref()
+                            .or_else(|| call["input"]["path"].as_str())
+                        {
+                            s.reads.insert(path.into());
+                        }
+                    }
+                    "Glob" | "Grep" => s.searches += 1,
+                    "Edit" => {
+                        if let Some(c) = change {
+                            s.change(c)
+                        }
+                    }
+                    _ => (),
+                }
+            } else if error_kind.as_deref() == Some("boundary") {
+                app.rows.push(Row::Note(
+                    Sev::Warn,
+                    format!("Blocked · {} · {output}", jingwei::trace::tool_label(call)),
+                ));
+            } else if name == "Edit" && status == "error" {
+                if let Some(t) = &mut app.status.task {
+                    t.phase = format!("Edit failed · {output}")
+                }
+            }
+        }
+        Record::RunEnd {
+            status,
+            duration_ms,
+            error,
+            ..
+        } => {
+            s.rows(&mut app.rows);
+            if !restoring && *status == Status::Completed {
+                if let Some(i) = s.last_answer {
+                    app.rows.push(Row::Line(text(&app.trace.entries[i])));
+                }
+            }
+            if matches!(status, Status::Failed | Status::MaxTurns) {
+                let mut reason = error.as_deref().unwrap_or("Execution failed").to_owned();
+                if s.retries > 1
+                    && matches!(
+                        app.trace
+                            .entries
+                            .get(index.saturating_sub(1))
+                            .map(|e| &e.record),
+                        Some(Record::RequestError { .. })
+                    )
+                {
+                    reason.push_str(&format!(" · {} attempts", s.retries))
+                }
+                app.rows.push(Row::Note(Sev::Err, reason))
+            }
+            let mut parts = vec![];
+            if s.changed() > 0 {
+                parts.push(format!("{} changed", count(s.changed(), "file", "files")))
+            }
+            match status {
+                Status::Completed if restoring => parts.push("Completed".into()),
+                Status::Completed => (),
+                Status::Cancelled => parts.push("Interrupted".into()),
+                Status::Failed => parts.push("Failed".into()),
+                Status::MaxTurns => parts.push("Max turns".into()),
+            }
+            parts.push(elapsed_str(Duration::from_millis(*duration_ms)));
+            app.rows.push(Row::Summary(parts.join(" · ")));
+            app.rows.push(Row::Sep);
+            app.status.task = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        model::Mode,
+        trace,
+        update::{update, Ev},
+        view,
+    };
+    use super::*;
+    use crate::ui::Msg;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_json::json;
+
+    fn step(app: &mut App, r: Record) {
+        let seq = app.trace.entries.len() as u64 + 2;
+        receive(
+            app,
+            Event::Record(Arc::new(Entry {
+                seq,
+                time_ms: seq * 10,
+                run_id: 1,
+                record: r,
+            })),
+        )
+    }
+    fn begin() -> App {
+        let mut a = App::new();
+        update(&mut a, Ev::Msg(Msg::TaskBegin));
+        step(
+            &mut a,
+            Record::RunStart {
+                input: "review".into(),
+                mode: "tui".into(),
+            },
+        );
+        a
+    }
+    fn response(a: &mut App, step_no: u32, content: Value) {
+        step(
+            a,
+            Record::Request {
+                step: step_no,
+                attempt: 1,
+                messages: 1,
+                input_bytes: 42,
+            },
+        );
+        step(
+            a,
+            Record::Response {
+                step: step_no,
+                attempt: 1,
+                duration_ms: 43,
+                usage: json!({"input_tokens":10,"output_tokens":2}),
+                content: content.as_array().unwrap().clone(),
+                stop_reason: "end_turn".into(),
+            },
+        );
+    }
+    fn result(a: &mut App, n: u32, id: &str, output: &str, change: Option<Value>) {
+        step(
+            a,
+            Record::ToolResult {
+                step: n,
+                id: id.into(),
+                status: "ok".into(),
+                duration_ms: 2,
+                output: output.into(),
+                change,
+                error_kind: None,
+                read_path: None,
+            },
+        );
+    }
+    fn finish(a: &mut App, status: Status) {
+        step(
+            a,
+            Record::RunEnd {
+                status,
+                steps: 1,
+                duration_ms: 4100,
+                error: (status == Status::Failed).then(|| "broken".into()),
+            },
+        );
+    }
+    fn rows(a: &App) -> String {
+        view::flush_lines(a, 70, 0)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    fn pane(a: &App) -> String {
+        view::pane(a, 70, 24)
+            .lines
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    fn key(a: &mut App, k: KeyCode) {
+        let mods = if k == KeyCode::Char('o') {
+            KeyModifiers::CONTROL
+        } else {
+            KeyModifiers::NONE
+        };
+        update(a, Ev::Key(KeyEvent::new(k, mods)));
+    }
+    #[test]
+    fn hundred_reads_and_fifty_searches_leave_one_summary() {
+        let mut a = begin();
+        let calls=(0..150).map(|i|json!({"type":"tool_use","id":i.to_string(),"name":if i<100{"Read"}else{"Grep"},"input":{"path":format!("file{}",i%99)}})).collect();
+        response(&mut a, 1, Value::Array(calls));
+        for i in 0..150 {
+            result(&mut a, 1, &i.to_string(), "source", None);
+        }
+        assert_eq!(rows(&a), "❯ review");
+        assert!(pane(&a).contains("Read 99 files · 50 searches"));
+        response(&mut a, 2, json!([{"type":"text","text":"finished"}]));
+        finish(&mut a, Status::Completed);
+        assert_eq!(
+            rows(&a),
+            "❯ review\nRead 99 files · 50 searches\nfinished\n4s\n"
+        );
+        assert_eq!(a.status.total.input, 20);
+        assert_eq!(
+            a.trace
+                .items
+                .iter()
+                .filter(|i| i.block.is_some() && i.end.is_some())
+                .count(),
+            150
+        );
+    }
+    #[test]
+    fn transient_text_never_flushes_and_only_last_comment_survives() {
+        let mut a = begin();
+        receive(&mut a, Event::Progress(Progress::Thinking));
+        update(&mut a, Ev::Tick(Duration::from_secs(60)));
+        assert!(pane(&a).contains("Thinking"));
+        let height = view::pane(&a, 70, 24).lines.len();
+        for n in 1..=20 {
+            let message = format!("comment {n}!");
+            response(
+                &mut a,
+                n,
+                json!([{"type":"thinking","thinking":"hidden"},{"type":"text","text":message},{"type":"tool_use","id":"same","name":"Read","input":{"path":"main.rs"}}]),
+            );
+            receive(
+                &mut a,
+                Event::Progress(Progress::ToolStarted("same".into())),
+            );
+            assert!(pane(&a).contains("Reading main.rs"));
+            assert!(pane(&a).contains(&message));
+            assert!(!pane(&a).contains("hidden"));
+            result(&mut a, n, "same", "source", None);
+        }
+        assert!(!pane(&a).contains("comment 19!"));
+        receive(
+            &mut a,
+            Event::Progress(Progress::Text("zero\none\ntwo\nthree\nfour\nfive".into())),
+        );
+        assert!(!pane(&a).contains("zero"));
+        assert!(pane(&a).contains("five"));
+        assert_eq!(view::pane(&a, 70, 24).lines.len(), height);
+        assert_eq!(rows(&a), "❯ review");
+        response(&mut a, 21, json!([{"type":"text","text":"final answer"}]));
+        finish(&mut a, Status::Completed);
+        assert_eq!(rows(&a).matches("final answer").count(), 1);
+        assert!(!rows(&a).contains("comment"));
+        assert!(!pane(&a).contains("five"));
+    }
+    #[test]
+    fn trace_details_are_lazy_safe_and_do_not_move_with_new_records() {
+        let mut a = begin();
+        response(
+            &mut a,
+            1,
+            json!([{"type":"tool_use","id":"r","name":"Read","input":{"path":"file"}}]),
+        );
+        result(
+            &mut a,
+            1,
+            "r",
+            &format!("{}last\x1b[2J", "hello\n".repeat(8000)),
+            None,
+        );
+        a.input.text = "draft".into();
+        for _ in 0..100 {
+            key(&mut a, KeyCode::Char('o'));
+            assert_eq!(a.mode, Mode::Trace);
+            let lines = trace::render(&mut a, 60, 9);
+            assert!(lines.iter().any(|l| l.to_string().contains("Read file")));
+            assert!(!lines.iter().any(|l| l.to_string().contains("hello")));
+            key(&mut a, KeyCode::Char('o'));
+        }
+        assert_eq!(rows(&a), "❯ review");
+        assert_eq!(a.input.text, "draft");
+        key(&mut a, KeyCode::Char('o'));
+        key(&mut a, KeyCode::Enter);
+        trace::render(&mut a, 60, 9);
+        key(&mut a, KeyCode::End);
+        response(&mut a, 2, json!([{"type":"text","text":"done"}]));
+        finish(&mut a, Status::Completed);
+        assert_eq!(a.mode, Mode::Trace);
+        let lines = trace::render(&mut a, 60, 9);
+        assert!(lines.iter().any(|l| l.to_string().contains("last")));
+        assert!(!lines.iter().any(|l| l.to_string().contains('\x1b')));
+        key(&mut a, KeyCode::Esc);
+        assert!(trace::render(&mut a, 60, 9)
+            .iter()
+            .any(|l| l.to_string().starts_with('❯') && l.to_string().contains("Read file")));
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.mode, Mode::Conversation);
+        assert_eq!(rows(&a).matches("done").count(), 1);
+    }
+    #[test]
+    fn edits_are_grouped_by_path_even_on_failure() {
+        let mut a = begin();
+        for n in 1..=10 {
+            response(
+                &mut a,
+                n,
+                json!([{"type":"tool_use","id":"e","name":"Edit","input":{"path":"a","old":"x","new":"y"}}]),
+            );
+            result(
+                &mut a,
+                n,
+                "e",
+                "ok",
+                Some(
+                    json!({"path":"a","before":(n>1).then(||(n-1).to_string()),"after":n.to_string()}),
+                ),
+            );
+        }
+        finish(&mut a, Status::Failed);
+        update(&mut a, Ev::Msg(Msg::TaskEnd(Some("broken".into()))));
+        let out = rows(&a);
+        assert_eq!(out.matches("A  a").count(), 1);
+        assert!(out.contains("10 edits"));
+        assert_eq!(out.matches("broken").count(), 1);
+        assert!(out.contains("1 file changed · Failed"));
+    }
+    #[test]
+    fn noops_reversals_and_discontinuous_edits_are_distinct() {
+        let mut s = Summary::default();
+        for (path, before, after) in [
+            ("a", "1", "1"),
+            ("b", "1", "2"),
+            ("b", "2", "1"),
+            ("c", "1", "2"),
+            ("c", "3", "4"),
+            ("d", "1", "2"),
+        ] {
+            s.change(&json!({"path":path,"before":before,"after":after}))
+        }
+        let mut a = App::new();
+        s.rows(&mut a.rows);
+        assert_eq!(s.changed(), 1);
+        let out = rows(&a);
+        assert!(
+            out.contains("restored") && out.contains("external change") && out.contains("M  d")
+        );
+        assert_eq!(out.lines().count(), 3)
+    }
+    #[test]
+    fn resume_replays_only_latest_summary_and_preserves_unconfirmed_edits() {
+        let mut a = begin();
+        response(&mut a, 1, json!([{"type":"text","text":"earlier answer"}]));
+        finish(&mut a, Status::Completed);
+        let mut history = a
+            .trace
+            .entries
+            .into_iter()
+            .map(|e| Arc::try_unwrap(e).unwrap())
+            .collect::<Vec<_>>();
+        let mut b = begin();
+        response(
+            &mut b,
+            1,
+            json!([{"type":"tool_use","id":"edit","name":"Edit","input":{"path":"work.rs"}}]),
+        );
+        let offset = history.len() as u64;
+        history.extend(b.trace.entries.into_iter().map(|e| {
+            let mut e = Arc::try_unwrap(e).unwrap();
+            e.run_id = 2;
+            e.seq += offset;
+            e
+        }));
+        let mut a = App::new();
+        restore(&mut a, json!({}), history);
+        assert!(rows(&a).contains("work.rs · Edit result unknown"));
+        assert_eq!(rows(&a).matches("❯ review").count(), 1);
+        assert!(!rows(&a).contains("earlier answer"));
+        assert!(trace::render(&mut a, 80, 24)
+            .iter()
+            .any(|l| l.to_string().contains("earlier answer")));
+        assert_eq!(a.status.total.input, 20);
+    }
+
+    #[test]
+    fn cancelled_run_keeps_edits_and_drops_truncated_answer() {
+        let mut a = begin();
+        response(
+            &mut a,
+            1,
+            json!([{"type":"tool_use","id":"e","name":"Edit","input":{"path":"one.rs"}}]),
+        );
+        result(
+            &mut a,
+            1,
+            "e",
+            "ok",
+            Some(json!({"path":"one.rs","before":"a","after":"b"})),
+        );
+        receive(&mut a, Event::Progress(Progress::Text("unstable".into())));
+        a.cancel_sent = true;
+        assert!(pane(&a).contains("Cancelling"));
+        finish(&mut a, Status::Cancelled);
+        assert!(rows(&a).contains("M  one.rs"));
+        assert!(rows(&a).contains("Interrupted"));
+        assert!(!rows(&a).contains("unstable"));
+        assert!(!pane(&a).contains("unstable"));
+    }
+    #[test]
+    fn boundary_warning_and_trim_are_visible_but_retries_do_not_scroll() {
+        let mut a = begin();
+        for _ in 0..2 {
+            step(&mut a, Record::Trim { first: 0, count: 1 })
+        }
+        response(
+            &mut a,
+            1,
+            json!([{"type":"tool_use","id":"r","name":"Read","input":{"path":"../private"}}]),
+        );
+        step(
+            &mut a,
+            Record::ToolResult {
+                step: 1,
+                id: "r".into(),
+                status: "error".into(),
+                duration_ms: 1,
+                output: "denied".into(),
+                change: None,
+                error_kind: Some("boundary".into()),
+                read_path: None,
+            },
+        );
+        assert_eq!(rows(&a).matches("trimmed").count(), 1);
+        assert!(rows(&a).contains("Blocked · Read ../private"));
+        receive(
+            &mut a,
+            Event::Progress(Progress::Retrying {
+                attempt: 2,
+                limit: 3,
+            }),
+        );
+        assert!(pane(&a).contains("Retrying request 2/3"));
+        response(&mut a, 2, json!([{"type":"text","text":"ok"}]));
+        finish(&mut a, Status::Completed);
+        assert!(!rows(&a).contains("Retrying"));
+        assert!(!pane(&a).contains("Retrying"));
+    }
+    #[test]
+    fn small_terminal_and_untrusted_output_stay_within_bounds() {
+        let mut a = begin();
+        receive(
+            &mut a,
+            Event::Progress(Progress::Text("精卫\x1b[2J👩‍💻".repeat(300))),
+        );
+        for (w, h) in [(12, 5), (20, 7), (40, 10)] {
+            let p = view::pane(&a, w, h);
+            assert!(p.lines.len() <= h as usize);
+            assert!(p
+                .lines
+                .iter()
+                .all(|l| l.width() <= w as usize && !l.to_string().contains('\x1b')));
+            assert!(p.lines.iter().any(|l| l.to_string().contains("0s")));
+        }
+    }
+}

@@ -18,10 +18,10 @@ flowchart TD
     context --> event
     agent --> anthropic
     agent --> tools
-    agent --> message
+    trace --> event
     settings --> ModelConfig
     agent --> ModelConfig
-    anthropic --> message
+    anthropic --> event
     anthropic --> ModelConfig
     anthropic --> transport
     anthropic --> stream
@@ -42,5 +42,14 @@ flowchart TD
   app --> settings
   app --> session
   app --> agent
-  tui --> message
-  plain --> message
+  app --> trace
+  app --> event
+  plain --> event
+  tui --> traceView
+  update --> conversation
+  view --> conversation
+  conversation --> trace
+  traceView --> trace
+  traceView --> model
+  model --> trace
+  session --> trace

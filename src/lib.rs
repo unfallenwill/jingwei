@@ -2,15 +2,15 @@
 mod agent;
 mod anthropic;
 mod cancel;
-mod message;
 pub mod session;
 mod settings;
 mod tools;
+pub mod trace;
 
-pub use agent::{Agent, Record, Status};
+pub use agent::Agent;
 pub use cancel::CancelToken;
-pub use message::{Msg, Sev, Usage};
 pub use settings::{Effort, ModelConfig, Redactor, Settings};
+pub use trace::{Entry, Progress, Record, Status, Usage};
 
 #[derive(Debug)]
 pub enum Error {

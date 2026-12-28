@@ -12,7 +12,7 @@
 //! screen before jingwei started keep working. (An alternate screen would
 //! also make wheel events arrive as ↑/↓ keys on many terminals — which the
 //! input row would eat as history recall.) The one full-screen view, the
-//! Ctrl-O review overlay, takes the alternate screen only while it is open
+//! Ctrl-O Trace overlay, takes the alternate screen only while it is open
 //! and restores the primary screen on return.
 //!
 //! [`Stage`] draws the pane without ratatui's inline viewport on purpose:
@@ -34,7 +34,9 @@
 //! presentation until the frame closes (terminals without the mode ignore
 //! it, and still take the whole frame as one contiguous write).
 
+mod conversation;
 pub mod model;
+mod trace;
 pub mod update;
 pub mod view;
 
@@ -424,19 +426,23 @@ fn needs_paint(
     }
 }
 
-pub async fn run(cfg: Arc<AppConfig>, conversation: Conversation) -> crate::Result<()> {
+pub async fn run(cfg: Arc<AppConfig>, mut conversation: Conversation) -> crate::Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let sink = ChannelSink::new(tx);
     let mut app = App::new();
-    set_model(&mut app, &conversation, &sink);
+    let redactor = cfg.settings.redactor();
+    app.rows.push(model::Row::Line(format!(
+        "jingwei {}  ·  {}",
+        env!("CARGO_PKG_VERSION"),
+        cfg.root.display()
+    )));
+    set_model(&mut app, &mut conversation);
     if cfg.persistent() {
         app.input.history = load_history();
         app.input.hist_pos = app.input.history.len()
     }
     let session = Arc::new(AsyncMutex::new(conversation));
     let mut run: Option<RunHandle> = None;
-    sink.show(Msg::Banner(
-        "type a task · Ctrl-J breaks the line · Ctrl-O unfolds · Ctrl-C interrupts (twice exits) · /quit or Ctrl-D exits".into()));
     // Raw mode, bracketed paste, and the kitty keyboard protocol. No
     // alternate screen, no mouse.
     crossterm::terminal::enable_raw_mode().map_err(|e| Error::Msg(format!("raw mode: {e}")))?;
@@ -475,7 +481,7 @@ pub async fn run(cfg: Arc<AppConfig>, conversation: Conversation) -> crate::Resu
 
     // How many transcript rows have already been handed to the scrollback.
     let mut flushed = 0usize;
-    // The Ctrl-O overlay; present only while the review view is open.
+    // The Ctrl-O overlay; present only while the Trace view is open.
     let mut overlay: Option<ratatui::Terminal<Backend>> = None;
     // What the primary screen currently shows: the size the pane was
     // painted at, and the pane. Frames that would paint the very same
@@ -486,7 +492,7 @@ pub async fn run(cfg: Arc<AppConfig>, conversation: Conversation) -> crate::Resu
         let mut done = false;
         while !done {
             match app.mode {
-                Mode::Input => {
+                Mode::Conversation => {
                     if overlay.take().is_some() {
                         // back on the primary screen: it still holds the pane
                         // and the whole scrollback, exactly as we left them.
@@ -555,7 +561,7 @@ pub async fn run(cfg: Arc<AppConfig>, conversation: Conversation) -> crate::Resu
                         painted = Some(((w, h), p));
                     }
                 }
-                Mode::Browse => {
+                Mode::Trace => {
                     if overlay.is_none() {
                         crossterm::execute!(
                             io::stdout(),
@@ -581,7 +587,7 @@ pub async fn run(cfg: Arc<AppConfig>, conversation: Conversation) -> crate::Resu
                         // terminal left inside the brackets would present
                         // nothing at all.
                         let _ = crossterm::execute!(io::stdout(), BeginSynchronizedUpdate);
-                        let drawn = draw_overlay(t, &app);
+                        let drawn = draw_overlay(t, &mut app);
                         let _ = crossterm::execute!(io::stdout(), EndSynchronizedUpdate);
                         drawn?;
                     }
@@ -621,8 +627,13 @@ pub async fn run(cfg: Arc<AppConfig>, conversation: Conversation) -> crate::Resu
                     // is an effect *after* the state transition, not a
                     // second interpretation path beside it
                     if let Some(m) = maybe {
-                        let ended = matches!(m, Msg::TaskEnd);
+                        let ended = matches!(m, Msg::TaskEnd(_));
+                        let streaming=matches!(&m,Msg::Event(crate::app::Event::Progress(jingwei::Progress::Text(_))));
                         step(&mut app, Ev::Msg(m));
+                        // A key may span multiple chunks.
+                        if streaming {
+                            if let Some(task)=&mut app.status.task{redactor.apply(&mut task.preview)}
+                        }
                         if ended {
                             if let Some(a) = run.take() {
                                 a.reap(&sink).await;
@@ -671,24 +682,26 @@ pub async fn run(cfg: Arc<AppConfig>, conversation: Conversation) -> crate::Resu
     outcome
 }
 
-/// One overlay frame: the full-screen review view, cursor hidden.
-fn draw_overlay(term: &mut ratatui::Terminal<Backend>, app: &App) -> io::Result<()> {
+/// One overlay frame: the full-screen Trace view, cursor hidden.
+fn draw_overlay(term: &mut ratatui::Terminal<Backend>, app: &mut App) -> io::Result<()> {
     term.draw(|f| {
         let area = f.area();
-        let screen = view::browse(app, area.width, area.height);
-        f.render_widget(ratatui::text::Text::from(screen.lines), area);
+        let screen = trace::render(app, area.width, area.height);
+        f.render_widget(ratatui::text::Text::from(screen), area);
     })?;
     Ok(())
 }
 
-fn set_model(app: &mut App, session: &Conversation, sink: &ChannelSink) {
+fn set_model(app: &mut App, session: &mut Conversation) {
     app.info = model::Info {
         model: session.name(),
         effort: session.effort(),
         context_limit: session.context_size(),
     };
-    app.status = Default::default();
-    sink.show(Msg::Banner(session.banner()));
+    conversation::restore(app, session.header(), std::mem::take(&mut session.history));
+    if let Some(warning) = session.notice() {
+        app.rows.push(model::Row::Note(Sev::Warn, warning))
+    }
 }
 
 fn handle(
@@ -716,7 +729,7 @@ fn handle(
     }
     const HELP: &str = concat!(
         "/model [provider/model] · /effort [level|default] · ",
-        "changes start a new session · /help · /quit"
+        "changes start a new session · Ctrl+O Trace · /help · /quit"
     );
     if let Some(rest) = line.strip_prefix('/') {
         let mut words = rest.split_whitespace();
@@ -756,7 +769,13 @@ fn handle(
                     (name.as_str(), Some(arg))
                 };
                 match cfg.switch(&mut current, model, effort) {
-                    Ok(true) => set_model(app, &current, sink),
+                    Ok(true) => {
+                        app.rows.push(model::Row::Summary(format!(
+                            "New session · {}",
+                            current.label()
+                        )));
+                        set_model(app, &mut current)
+                    }
                     Ok(false) => sink.show(Msg::Banner(current.label())),
                     Err(e) => sink.show(Msg::Note {
                         sev: Sev::Err,
@@ -775,24 +794,16 @@ fn handle(
     let cancel = scope.clone();
     let sink = sink.clone();
     let session = session.clone();
-    step(app, Ev::Msg(Msg::TaskBegin(line.clone())));
+    step(app, Ev::Msg(Msg::TaskBegin));
     let job = tokio::spawn(async move {
         let result = session
             .lock()
             .await
-            .run(&line, "tui", &cancel, &|m| sink.show(m))
+            .run(&line, "tui", &cancel, &|m| sink.show(Msg::Event(m)))
             .await;
-        if let Err(e) = result {
-            sink.show(Msg::Note {
-                sev: if matches!(e, Error::Interrupted) {
-                    Sev::Warn
-                } else {
-                    Sev::Err
-                },
-                text: e.to_string(),
-            })
-        }
-        sink.show(Msg::TaskEnd);
+        // RunEnd already carries model errors. Report a separate failure only
+        // when the application could not finish recording this run.
+        sink.show(Msg::TaskEnd(result.err().map(|e| e.to_string())));
     });
     *run = Some(RunHandle { scope, job });
 }
@@ -900,11 +911,11 @@ mod tests {
             .settings
             .resolve(&cfg.settings.default_model, None)
             .unwrap();
-        let current = cfg.open(&m, None).unwrap();
+        let mut current = cfg.open(&m, None).unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let sink = ChannelSink::new(tx);
         let mut app = App::new();
-        set_model(&mut app, &current, &sink);
+        set_model(&mut app, &mut current);
         let session = Arc::new(AsyncMutex::new(current));
         app.input.text = "/effort ".into();
         refresh_completion(&mut app, &cfg);
@@ -1184,7 +1195,7 @@ mod tests {
             &view::pane(&a, 80, 24)
         ));
         // rows landed for the scrollback
-        step(&mut a, Ev::Msg(Msg::Text("row\n".into())));
+        step(&mut a, Ev::Msg(Msg::Banner("row".into())));
         assert!(needs_paint(
             true,
             Some(&painted),
@@ -1194,8 +1205,13 @@ mod tests {
         ));
         // the live thinking block's clock: a tick moves its "· 1s" label,
         // so the pane still repaints while reasoning streams
-        step(&mut a, Ev::Msg(Msg::TaskBegin("t".into())));
-        step(&mut a, Ev::Msg(Msg::Think("reasoning".into())));
+        step(&mut a, Ev::Msg(Msg::TaskBegin));
+        step(
+            &mut a,
+            Ev::Msg(Msg::Event(crate::app::Event::Progress(
+                jingwei::Progress::Thinking,
+            ))),
+        );
         let thinking = ((80u16, 24u16), view::pane(&a, 80, 24));
         step(&mut a, Ev::Tick(model::TICK * 9));
         assert!(needs_paint(

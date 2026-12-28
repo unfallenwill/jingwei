@@ -1,10 +1,10 @@
 //! TUI update: the event-to-state transition, pure. `update` takes the app
 //! and one event and returns whatever action the outside world must perform
 //! (submit a task, cancel the agent, nothing). Every rule below — editing,
-//! history recall, scroll clamping, follow-the-tail, the fold ratchet — is
+//! history recall, scroll clamping, follow-the-tail, Trace navigation — is
 //! unit-tested without a terminal.
 
-use super::model::{App, Completion, CompletionItem, CompletionKind, Mode, Row, Scroll, Task};
+use super::model::{App, Completion, CompletionItem, CompletionKind, Mode, Row, Task};
 use crate::ui::Msg;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::time::Duration;
@@ -37,7 +37,7 @@ pub fn update(app: &mut App, ev: Ev) -> Action {
         Ev::Paste(p) => {
             // pasted line breaks are content now; while a task runs the
             // editor is locked
-            if !app.working() {
+            if !app.working() && app.mode == Mode::Conversation {
                 input_insert(app, &p);
             }
             Action::None
@@ -56,70 +56,30 @@ fn tick(app: &mut App, dt: Duration) -> Action {
 fn msg(app: &mut App, m: Msg) -> Action {
     match m {
         Msg::Banner(b) => app.rows.push(Row::Line(b)),
-        Msg::TaskBegin(t) => {
+        Msg::TaskBegin => {
             app.status.task = Some(Task {
-                text: t.clone(),
                 elapsed: Duration::ZERO,
+                phase: "Waiting for model".into(),
+                preview: String::new(),
+                comment: None,
             });
-            // each task starts with a tight pane; the floor grows with
-            // its live rows and holds through the folds between
-            app.status.pane_floor = 0;
             app.cancel_sent = false;
-            app.scroll = Scroll::Tail;
-            // a run boundary proves no request is in flight: a reading
-            // the last run left open (a request that never sent its
-            // `Done`) must not be folded by this run's first `Done`
-            app.status.pending = None;
-            // a working task locks the editor — drop any open menu
             dismiss_completion(app);
-            app.flush_partial();
-            app.rows.push(Row::Task(t));
         }
-        Msg::TaskEnd => {
-            app.flush_partial();
-            app.fold_thought();
-            app.status.task = None;
+        Msg::Event(e) => super::conversation::receive(app, e),
+        Msg::TaskEnd(error) => {
+            if let Some(reason) = error {
+                let recorded = matches!(app.trace.entries.last().map(|e|&e.record),Some(jingwei::Record::RunEnd{error:Some(s),..}) if *s==reason);
+                if !recorded {
+                    app.rows.push(Row::Note(crate::ui::Sev::Err, reason))
+                }
+            }
+            if app.status.task.take().is_some() {
+                super::conversation::interrupted(app)
+            }
             app.cancel_sent = false;
-            app.rows.push(Row::Sep);
         }
-        Msg::Text(t) => app.push_text(&t),
-        Msg::Think(t) => app.push_think(&t),
-        Msg::ThinkEnd => app.fold_thought(),
-        Msg::Tool {
-            name,
-            summary,
-            output,
-        } => {
-            app.fold_tool(format!("[{name}] {summary}"), output);
-        }
-        Msg::Note { sev, text } => {
-            app.flush_partial();
-            app.rows.push(Row::Note(sev, text));
-        }
-        Msg::Usage(u) => {
-            app.status.turn = u;
-            // the reading this request's `Done` will close — the only
-            // place a fold may take its numbers from
-            app.status.pending = Some(u);
-        }
-        Msg::OutTokens(n) => {
-            app.status.turn.output = n;
-            // the live count refines the reading the `Usage` carried;
-            // the pending copy must carry it too, or the total
-            // under-counts the output of the request it belongs to
-            if let Some(p) = app.status.pending.as_mut() {
-                p.output = n;
-            }
-        }
-        Msg::Done => {
-            // the reading the request opened, folded exactly once; a
-            // `Done` that closes nothing folds nothing
-            if let Some(u) = app.status.pending.take() {
-                app.status.total.add(&u);
-            }
-            app.flush_partial();
-            app.fold_thought();
-        }
+        Msg::Note { sev, text } => app.rows.push(Row::Note(sev, text)),
     }
     Action::None
 }
@@ -132,8 +92,8 @@ fn key(app: &mut App, k: KeyEvent) -> Action {
         return Action::None;
     }
     match app.mode {
-        Mode::Input => input_mode(app, k),
-        Mode::Browse => browse_mode(app, k),
+        Mode::Conversation => input_mode(app, k),
+        Mode::Trace => browse_mode(app, k),
     }
 }
 
@@ -376,7 +336,7 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
             app.input.draft = None;
             // the editor empties for the next task; Up recalls this one
             input_clear(app);
-            app.scroll = Scroll::Tail;
+
             // submitting a slash command closes the menu — its work is done
             dismiss_completion(app);
             Action::Submit(line)
@@ -468,7 +428,7 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
         KeyCode::PageUp => {
             dismiss_completion(app);
             browse(app);
-            app.scroll = app.scroll.lift(10);
+            app.navigation.key(KeyCode::PageUp, app.trace.items.len());
             Action::None
         }
         _ => Action::None,
@@ -480,30 +440,27 @@ fn browse_mode(app: &mut App, k: KeyEvent) -> Action {
         if app.working() {
             return ctrl_c_ladder(app);
         } else {
-            app.mode = Mode::Input;
+            app.mode = Mode::Conversation;
         }
         return Action::None;
     }
     match k.code {
-        // Ctrl-O (and q, Esc) return to the REPL; folds stay expanded.
-        KeyCode::Char('o') if k.modifiers.contains(KeyModifiers::CONTROL) => app.mode = Mode::Input,
-        KeyCode::Char('q') | KeyCode::Esc => app.mode = Mode::Input,
-        KeyCode::Up | KeyCode::Char('k') => app.scroll = app.scroll.lift(1),
-        KeyCode::Down | KeyCode::Char('j') => app.scroll = app.scroll.sink(1),
-        KeyCode::PageUp => app.scroll = app.scroll.lift(10),
-        KeyCode::PageDown => app.scroll = app.scroll.sink(10),
-        KeyCode::Char('g') | KeyCode::Home => app.scroll = Scroll::TOP,
-        KeyCode::Char('G') | KeyCode::End => app.scroll = Scroll::Tail,
-        _ => {}
+        KeyCode::Char('o') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.mode = Mode::Conversation
+        }
+        KeyCode::Char('q') | KeyCode::Esc => {
+            if app.navigation.detail.take().is_none() {
+                app.mode = Mode::Conversation
+            }
+        }
+        key => app.navigation.key(key, app.trace.items.len()),
     }
     Action::None
 }
 
-/// Enter the expanded review mode: open every fold (the ratchet), take the
-/// user's eyes with us.
 fn browse(app: &mut App) {
-    app.expand_all();
-    app.mode = Mode::Browse;
+    app.navigation.detail = None;
+    app.mode = Mode::Trace;
 }
 
 // ---- the line editor --------------------------------------------------------
@@ -599,7 +556,7 @@ fn history(app: &mut App, d: i32) {
 mod tests {
     use super::super::model::TICK;
     use super::*;
-    use crate::ui::Usage;
+
     use crossterm::event::{KeyEventKind, KeyEventState};
 
     fn key(code: KeyCode, mods: KeyModifiers) -> Ev {
@@ -818,7 +775,7 @@ mod tests {
         let mut a = App::new();
         drive(&mut a, vec![Ev::Paste("one\ntwo".into())]);
         assert_eq!(a.input.text, "one\ntwo", "pasted breaks survive");
-        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("busy".into()))]);
+        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin)]);
         drive(&mut a, vec![Ev::Paste("x".into())]);
         assert_eq!(
             a.input.text, "one\ntwo",
@@ -854,301 +811,10 @@ mod tests {
         assert!(!a.quit);
     }
 
-    // ---- the fold ratchet (Ctrl-O) ----
-
-    fn seeded() -> App {
-        let mut a = App::new();
-        drive(
-            &mut a,
-            vec![
-                Ev::Msg(Msg::TaskBegin("t".into())),
-                Ev::Msg(Msg::Think("l1\nl2\nl3".into())),
-                Ev::Msg(Msg::ThinkEnd),
-                Ev::Msg(Msg::Tool {
-                    name: "Grep".into(),
-                    summary: "foo".into(),
-                    output: "a\nb".into(),
-                }),
-                Ev::Msg(Msg::TaskEnd),
-            ],
-        );
-        a
-    }
-
-    #[test]
-    fn ctrl_o_expands_all_then_returns_and_never_refolds() {
-        let mut a = seeded();
-        assert_eq!(a.closed_folds(), 2);
-        drive(&mut a, vec![key(KeyCode::Char('o'), KeyModifiers::CONTROL)]);
-        assert_eq!(a.mode, Mode::Browse);
-        assert_eq!(
-            a.closed_folds(),
-            0,
-            "every kind of fold opens: thought and tool"
-        );
-        // back to the REPL — and the ratchet holds
-        drive(&mut a, vec![key(KeyCode::Char('o'), KeyModifiers::CONTROL)]);
-        assert_eq!(a.mode, Mode::Input);
-        assert_eq!(a.closed_folds(), 0, "expanded stays expanded");
-        // a new thought arrives folded; Ctrl-O opens only what is closed
-        drive(
-            &mut a,
-            vec![Ev::Msg(Msg::Think("later".into())), Ev::Msg(Msg::ThinkEnd)],
-        );
-        assert_eq!(a.closed_folds(), 1);
-        drive(
-            &mut a,
-            vec![
-                key(KeyCode::Char('o'), KeyModifiers::CONTROL),
-                key(KeyCode::Char('o'), KeyModifiers::CONTROL),
-            ],
-        );
-        assert_eq!(a.closed_folds(), 0);
-    }
-
-    #[test]
-    fn q_and_esc_also_leave_browse() {
-        let mut a = seeded();
-        drive(&mut a, vec![key(KeyCode::Char('o'), KeyModifiers::CONTROL)]);
-        assert_eq!(a.mode, Mode::Browse);
-        drive(&mut a, vec![key(KeyCode::Char('q'), KeyModifiers::NONE)]);
-        assert_eq!(a.mode, Mode::Input);
-        drive(&mut a, vec![key(KeyCode::PageUp, KeyModifiers::NONE)]);
-        assert_eq!(
-            a.mode,
-            Mode::Browse,
-            "PgUp from the prompt is a shortcut into browse"
-        );
-        drive(&mut a, vec![key(KeyCode::Esc, KeyModifiers::NONE)]);
-        assert_eq!(a.mode, Mode::Input);
-    }
-
-    // ---- scrolling & following ----
-
-    #[test]
-    fn scrolling_up_stops_following_bottom_restores_it() {
-        let mut a = seeded();
-        drive(&mut a, vec![key(KeyCode::PageUp, KeyModifiers::NONE)]);
-        assert_eq!(a.scroll, Scroll::Up(10));
-        assert!(!a.scroll.is_tail());
-        // new content must not yank the view while the user reads
-        drive(&mut a, vec![Ev::Msg(Msg::Text("fresh\n".into()))]);
-        assert!(!a.scroll.is_tail(), "still reading");
-        // walking back to the bottom resumes following
-        drive(&mut a, vec![key(KeyCode::Char('G'), KeyModifiers::SHIFT)]); // 'G'
-        assert_eq!(a.scroll, Scroll::Tail);
-    }
-
-    // ---- messages ----
-
-    #[test]
-    fn thought_duration_is_measured_between_first_delta_and_fold() {
-        let mut a = App::new();
-        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("t".into()))]);
-        drive(&mut a, vec![Ev::Tick(TICK * 2)]); // thinking has not started yet
-        drive(&mut a, vec![Ev::Msg(Msg::Think("l1".into()))]);
-        drive(&mut a, vec![Ev::Tick(TICK), Ev::Tick(TICK * 9)]);
-        drive(&mut a, vec![Ev::Msg(Msg::ThinkEnd)]);
-        match a.rows.last() {
-            Some(Row::Thought(f)) => {
-                assert_eq!(f.duration, Some(TICK * 10), "anchored at the first delta")
-            }
-            r => panic!("thought folded: {r:?}"),
-        }
-        // outside a task there is no clock to read — no duration claimed
-        let mut b = App::new();
-        drive(
-            &mut b,
-            vec![Ev::Msg(Msg::Think("musing".into())), Ev::Msg(Msg::ThinkEnd)],
-        );
-        match b.rows.last() {
-            Some(Row::Thought(f)) => assert_eq!(f.duration, None),
-            r => panic!("thought folded: {r:?}"),
-        }
-    }
-
-    #[test]
-    fn streamed_text_lands_lines_and_keeps_partial_live() {
-        let mut a = App::new();
-        drive(&mut a, vec![Ev::Msg(Msg::Text("hello\nwor".into()))]);
-        assert_eq!(a.rows.len(), 1);
-        assert_eq!(a.partial, "wor");
-        drive(
-            &mut a,
-            vec![Ev::Msg(Msg::Text("ld\n".into())), Ev::Msg(Msg::Done)],
-        );
-        assert_eq!(a.partial, "");
-        assert!(
-            matches!(a.rows.last(), Some(Row::Line(l)) if l == "world"),
-            "the tail landed"
-        );
-    }
-
-    #[test]
-    fn a_run_ends_with_a_separator_row() {
-        let a = seeded();
-        assert!(
-            matches!(a.rows.last(), Some(Row::Sep)),
-            "TaskEnd lands a named separator"
-        );
-    }
-
-    #[test]
-    fn usage_folds_into_totals_on_done() {
-        let mut a = App::new();
-        let u = Usage {
-            input: 10,
-            output: 5,
-            ..Usage::default()
-        };
-        drive(&mut a, vec![Ev::Msg(Msg::Usage(u))]);
-        assert_eq!(a.status.turn.output, 5);
-        drive(&mut a, vec![Ev::Msg(Msg::OutTokens(9))]);
-        assert_eq!(a.status.turn.output, 9);
-        drive(&mut a, vec![Ev::Msg(Msg::Done)]);
-        assert_eq!((a.status.total.input, a.status.total.output), (10, 9));
-    }
-
-    #[test]
-    fn a_done_without_a_usage_adds_nothing() {
-        let mut a = App::new();
-        // the previous request's reading is still on the bar
-        a.status.turn = Usage {
-            input: 10,
-            output: 5,
-            ..Usage::default()
-        };
-        drive(&mut a, vec![Ev::Msg(Msg::Done)]);
-        assert_eq!(
-            a.status.total,
-            Usage::default(),
-            "a stray Done folds nothing"
-        );
-        assert_eq!(a.status.turn.output, 5, "the live reading survives");
-    }
-
-    #[test]
-    fn a_usage_then_a_done_counts_once() {
-        let mut a = App::new();
-        let u = Usage {
-            input: 10,
-            output: 5,
-            ..Usage::default()
-        };
-        drive(&mut a, vec![Ev::Msg(Msg::Usage(u)), Ev::Msg(Msg::Done)]);
-        assert_eq!(a.status.total, u, "the reported usage is folded");
-        assert_eq!(
-            a.status.turn, u,
-            "the bar's context reading survives the fold"
-        );
-        assert_eq!(a.status.pending, None, "the reading was taken exactly once");
-    }
-
-    #[test]
-    fn two_dones_in_a_row_count_once() {
-        let mut a = App::new();
-        let u = Usage {
-            input: 10,
-            output: 5,
-            ..Usage::default()
-        };
-        drive(
-            &mut a,
-            vec![
-                Ev::Msg(Msg::Usage(u)),
-                Ev::Msg(Msg::Done),
-                Ev::Msg(Msg::Done),
-            ],
-        );
-        assert_eq!(a.status.total, u, "not twice");
-    }
-
-    #[test]
-    fn out_tokens_refines_the_pending_reading() {
-        let mut a = App::new();
-        let u = Usage {
-            input: 10,
-            output: 0,
-            ..Usage::default()
-        };
-        drive(&mut a, vec![Ev::Msg(Msg::Usage(u))]);
-        drive(&mut a, vec![Ev::Msg(Msg::OutTokens(9))]);
-        drive(&mut a, vec![Ev::Msg(Msg::Done)]);
-        assert_eq!(
-            a.status.total.output, 9,
-            "the total carries the refined count"
-        );
-        assert_eq!(a.status.turn.output, 9);
-    }
-
-    #[test]
-    fn a_new_run_drops_a_reading_the_last_one_left_open() {
-        let mut a = App::new();
-        // a request that reported usage and never sent its Done
-        drive(
-            &mut a,
-            vec![Ev::Msg(Msg::Usage(Usage {
-                input: 10,
-                output: 5,
-                ..Usage::default()
-            }))],
-        );
-        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("next".into()))]);
-        drive(&mut a, vec![Ev::Msg(Msg::Done)]);
-        assert_eq!(
-            a.status.total,
-            Usage::default(),
-            "the stale reading is not folded"
-        );
-    }
-    /// The transcript's rows as plain text, in order — so a test can pin
-    /// the *order* the rows land in, not only that they exist.
-    fn row_texts(app: &App) -> Vec<String> {
-        app.rows
-            .iter()
-            .map(|r| match r {
-                Row::Task(t) => format!("task {t}"),
-                Row::Line(l) => l.clone(),
-                Row::Thought(f) => format!("thought #{}", f.n),
-                Row::Tool { head, .. } => head.clone(),
-                Row::Note(_, t) => t.clone(),
-                Row::Sep => "sep".to_string(),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn pane_floor_is_a_high_water_mark_reset_per_task() {
-        let mut a = App::new();
-        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("t".into()))]);
-        assert_eq!(a.status.pane_floor, 0, "a task starts tight");
-        drive(
-            &mut a,
-            vec![Ev::Msg(Msg::Think("l1\nl2\nl3\nl4\nl5".into()))],
-        );
-        assert_eq!(a.status.pane_floor, 4, "the head plus the capped tail");
-        drive(&mut a, vec![Ev::Msg(Msg::ThinkEnd)]);
-        assert_eq!(a.status.pane_floor, 4, "a fold does not lower the floor");
-        drive(&mut a, vec![Ev::Msg(Msg::Think("one line".into()))]);
-        assert_eq!(a.status.pane_floor, 4, "a smaller block does not either");
-        drive(&mut a, vec![Ev::Msg(Msg::Text("partial".into()))]);
-        assert_eq!(
-            a.status.pane_floor, 4,
-            "the partial row fits under the mark"
-        );
-        drive(&mut a, vec![Ev::Msg(Msg::TaskEnd)]);
-        assert_eq!(
-            a.status.pane_floor, 4,
-            "idle keeps it — the bar keeps its row"
-        );
-        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("next".into()))]);
-        assert_eq!(a.status.pane_floor, 0, "the next task starts tight again");
-    }
-
     #[test]
     fn ticks_accumulate_measured_deltas_not_fixed_steps() {
         let mut a = App::new();
-        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("t".into()))]);
+        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin)]);
         // a busy loop skips ticks; the next tick carries the whole gap
         drive(&mut a, vec![Ev::Tick(TICK), Ev::Tick(TICK * 7)]);
         assert_eq!(a.status.task.as_ref().unwrap().elapsed, TICK * 8);
@@ -1156,8 +822,8 @@ mod tests {
 
     #[test]
     fn ctrl_c_cancels_when_working_clears_when_idle_twice_exits() {
-        let mut a = seeded();
-        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("running".into()))]);
+        let mut a = App::new();
+        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin)]);
         let acts = drive(&mut a, vec![key(KeyCode::Char('c'), KeyModifiers::CONTROL)]);
         assert_eq!(acts, vec![Action::Cancel]);
         assert!(a.cancel_sent);
@@ -1175,7 +841,7 @@ mod tests {
     #[test]
     fn input_is_locked_while_working() {
         let mut a = App::new();
-        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("busy".into()))]);
+        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin)]);
         type_str(&mut a, "xyz");
         assert_eq!(a.input.text, "");
         drive(&mut a, vec![key(KeyCode::Enter, KeyModifiers::NONE)]);
@@ -1486,7 +1152,7 @@ mod tests {
             "",
             fake_candidates(CompletionKind::Command, ""),
         );
-        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("busy".into()))]);
+        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin)]);
         assert!(
             a.completion.is_none(),
             "TaskBegin locks the editor and the menu"
@@ -1500,23 +1166,7 @@ mod tests {
     fn a_banner_lands_as_a_line_of_the_transcript() {
         let mut a = App::new();
         drive(&mut a, vec![Ev::Msg(Msg::Banner("jingwei 0.1.0".into()))]);
-        assert_eq!(row_texts(&a), vec!["jingwei 0.1.0".to_string()]);
-    }
-
-    /// A live output count with no request in flight moves the bar and
-    /// nothing else: there is no pending reading to refine.
-    #[test]
-    fn a_live_output_count_with_no_request_in_flight_only_moves_the_bar() {
-        let mut a = App::new();
-        drive(&mut a, vec![Ev::Msg(Msg::OutTokens(9))]);
-        assert_eq!(a.status.turn.output, 9, "the live count moves");
-        assert!(a.status.pending.is_none(), "there is no reading to refine");
-        drive(&mut a, vec![Ev::Msg(Msg::Done)]);
-        assert_eq!(
-            a.status.total,
-            Usage::default(),
-            "a stray Done folds nothing"
-        );
+        assert!(matches!(&a.rows[..],[Row::Line(t)] if t=="jingwei 0.1.0"));
     }
 
     /// A key the terminal reports as anything but a press does nothing at
@@ -1717,43 +1367,19 @@ mod tests {
     /// cancel.
     #[test]
     fn a_control_c_in_browse_cancels_while_working_and_leaves_otherwise() {
-        let mut a = seeded();
+        let mut a = App::new();
         drive(&mut a, vec![key(KeyCode::Char('o'), KeyModifiers::CONTROL)]);
-        assert_eq!(a.mode, Mode::Browse);
-        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin("running".into()))]);
+        assert_eq!(a.mode, Mode::Trace);
+        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin)]);
         let acts = drive(&mut a, vec![key(KeyCode::Char('c'), KeyModifiers::CONTROL)]);
         assert_eq!(acts, vec![Action::Cancel], "the ladder starts");
         assert!(a.cancel_sent);
         // idle: Ctrl-C leaves the overlay
-        let mut b = seeded();
+        let mut b = App::new();
         drive(&mut b, vec![key(KeyCode::Char('o'), KeyModifiers::CONTROL)]);
         let acts = drive(&mut b, vec![key(KeyCode::Char('c'), KeyModifiers::CONTROL)]);
         assert_eq!(acts, vec![Action::None]);
-        assert_eq!(b.mode, Mode::Input, "the overlay closes");
-    }
-
-    /// The overlay scrolls: a row at a time, a page at a time, and not
-    /// at all for a key it does not use.
-    #[test]
-    fn the_overlay_scrolls_a_row_and_a_page_at_a_time() {
-        let mut a = seeded();
-        drive(&mut a, vec![key(KeyCode::Char('o'), KeyModifiers::CONTROL)]);
-        drive(&mut a, vec![key(KeyCode::Up, KeyModifiers::NONE)]);
-        assert_eq!(a.scroll, Scroll::Up(1), "one row up");
-        drive(&mut a, vec![key(KeyCode::Char('j'), KeyModifiers::NONE)]);
-        assert_eq!(a.scroll, Scroll::Tail, "one row down, back to the tail");
-        drive(&mut a, vec![key(KeyCode::Char('k'), KeyModifiers::NONE)]);
-        assert_eq!(a.scroll, Scroll::Up(1), "'k' scrolls up too");
-        drive(&mut a, vec![key(KeyCode::PageDown, KeyModifiers::NONE)]);
-        assert_eq!(a.scroll, Scroll::Tail, "a page down returns to the tail");
-        drive(&mut a, vec![key(KeyCode::PageUp, KeyModifiers::NONE)]);
-        assert_eq!(a.scroll, Scroll::Up(10), "a page up lifts ten rows");
-        drive(&mut a, vec![key(KeyCode::Char('x'), KeyModifiers::NONE)]);
-        assert_eq!(
-            a.scroll,
-            Scroll::Up(10),
-            "a key the overlay does not use scrolls nothing"
-        );
+        assert_eq!(b.mode, Mode::Conversation, "the overlay closes");
     }
 
     /// With no history behind it, the recall keys do nothing.

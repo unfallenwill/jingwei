@@ -26,7 +26,7 @@ pub(crate) fn schemas() -> Vec<Value> {
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key]
         .as_str()
-        .ok_or_else(|| format!("{key} must be a string"))
+        .ok_or_else(|| format!("{key} must be a string").into())
 }
 
 impl Workspace {
@@ -35,7 +35,7 @@ impl Workspace {
         name: &str,
         input: &Value,
         cancel: &CancelToken,
-    ) -> Result<(String, Option<Value>)> {
+    ) -> Result<(String, Option<Value>, Option<String>)> {
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
@@ -48,19 +48,19 @@ impl Workspace {
             match tool["input_schema"]["properties"][key]["type"].as_str() {
                 Some("string") if value.is_string() => (),
                 Some("integer") if value.as_u64().is_some_and(|v| v > 0) => (),
-                _ => return Err(format!("invalid argument {key}")),
+                _ => return Err(format!("invalid argument {key}").into()),
             }
         }
         let out = match name {
-            "Read" => self.read(input)?,
+            "Read" => return self.read(input).map(|(s, path)| (s, None, Some(path))),
             "Glob" | "Grep" => self.search(name, input, cancel)?,
-            "Edit" => return self.edit(input),
+            "Edit" => return self.edit(input).map(|(s, c)| (s, c, None)),
             _ => return Err("unknown tool".into()),
         };
-        Ok((out, None))
+        Ok((out, None, None))
     }
 
-    fn read(&mut self, v: &Value) -> Result<String> {
+    fn read(&mut self, v: &Value) -> Result<(String, String)> {
         let path = self.resolve(string(v, "path")?, false)?;
         let src = text(&path)?;
         let offset = v["offset"].as_u64().unwrap_or(1) - 1;
@@ -79,8 +79,13 @@ impl Workspace {
         if !src.is_empty() && out.is_empty() {
             return Err("offset beyond end of file".into());
         }
+        let rel = path
+            .strip_prefix(&self.root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         self.note(path, src.as_bytes());
-        Ok(out)
+        Ok((out, rel))
     }
 }
 
@@ -113,6 +118,7 @@ mod tests {
         ] {
             assert!(call(&mut ws, name, json!({}))
                 .unwrap_err()
+                .text
                 .contains("unknown tool"))
         }
     }
@@ -145,6 +151,7 @@ mod tests {
         fs::write(&path, "三 outside").unwrap();
         assert!(call(&mut ws, "Edit", edit.clone())
             .unwrap_err()
+            .text
             .contains("changed"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "三 outside");
         call(&mut ws, "Read", json!({"path":"src/a"})).unwrap();

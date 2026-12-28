@@ -150,6 +150,8 @@ mod tests {
             duration_ms: 2,
             output: "done".into(),
             change: None,
+            error_kind: None,
+            read_path: None,
         })
         .unwrap();
         while let Some(r) = c.trim(1) {

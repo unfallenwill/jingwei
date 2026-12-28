@@ -80,13 +80,18 @@ fn allowed(from: &str, path: &str) -> bool {
         "agent" => from == "lib",
         "session" | "Session" => matches!(from, "lib" | "main" | "app" | "session"),
         "Agent" => matches!(from, "lib" | "app" | "agent"),
-        "Record" => matches!(from, "session" | "agent" | "lib"),
-        "settings" | "Settings" | "ModelConfig" | "Effort" | "Redactor" => matches!(
+        "trace" | "Entry" | "Progress" | "Record" | "Usage" => matches!(
+            from,
+            "trace" | "session" | "agent" | "lib" | "app" | "ui" | "anthropic"
+        ),
+        "Redactor" => matches!(from, "app" | "session" | "lib" | "trace" | "settings"),
+        "settings" | "Settings" | "ModelConfig" | "Effort" => matches!(
             from,
             "lib" | "app" | "agent" | "anthropic" | "session" | "main" | "settings"
         ),
+        "std" if from == "trace" && path.starts_with("std::fs") => false,
         "ureq" => from == "anthropic",
-        "message" | "Msg" | "Usage" => !matches!(from, "settings" | "tools" | "cancel"),
+        "Msg" => from == "ui",
         "tokio" if path.starts_with("tokio::process") => false,
         "std" if path.starts_with("std::process::Command") => false,
         _ => true,
@@ -120,7 +125,7 @@ fn production_dependencies() {
                     | "app"
                     | "tools"
                     | "session"
-                    | "message"
+                    | "trace"
                     | "settings"
                     | "cancel"
                     | "lib"
@@ -145,4 +150,16 @@ fn catches_reverse_edges_and_internal_access() {
     assert!(!v.contains(&"crate::ui::Show".into()));
     assert_eq!(v.iter().filter(|e| !allowed("agent", e)).count(), 3);
     assert!(!allowed("tools", "crate::anthropic::request"));
+    for edge in [
+        "crate::ui",
+        "crate::agent",
+        "crate::app",
+        "crate::session",
+        "std::fs",
+        "ratatui",
+    ] {
+        assert!(!allowed("trace", edge), "{edge}");
+    }
+    assert!(!allowed("ui", "crate::session::Session"));
+    assert!(!allowed("agent", "crate::ui::Msg"));
 }

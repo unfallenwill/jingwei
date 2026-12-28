@@ -8,12 +8,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
+use crate::{
+    trace::{now, redact},
+    Entry,
+};
 pub fn directory(home: &Path, root: &Path) -> PathBuf {
     home.join("sessions")
         .join(digest(root.as_os_str().as_encoded_bytes()))
@@ -22,10 +20,8 @@ pub fn directory(home: &Path, root: &Path) -> PathBuf {
 pub struct Session {
     pub id: String,
     file: File,
-    seq: u64,
-    run_id: u64,
+    pub header: Value,
     failed: bool,
-    secrets: Redactor,
     pub prompt_changed: bool,
 }
 
@@ -88,7 +84,7 @@ pub fn selection(dir: &Path, id: &str) -> Result<(String, Option<crate::Effort>)
 }
 
 // Compare the same allowlist we persist. A credential rotation is not a model change.
-fn parameters(p: &ModelConfig, secrets: &Redactor) -> Value {
+pub fn parameters(p: &ModelConfig, secrets: &Redactor) -> Value {
     let mut v = json!({"provider":p.provider,"model":p.model,"origin":p.origin(),
         "endpoint_id":digest(p.base_url.as_bytes()),"effort":p.effort,"wire_effort":p.wire_effort,
         "max_turns":p.max_turns,"max_tokens":p.max_tokens,"context_size":p.context_size});
@@ -136,20 +132,21 @@ impl Session {
         let mut s = Self {
             id,
             file,
-            seq: 0,
-            run_id: 0,
+            header: Value::Null,
             failed: false,
-            secrets,
             prompt_changed: false,
         };
-        let mut h = parameters(p, &s.secrets);
+        let mut h = parameters(p, &secrets);
         h["type"] = json!("session");
         h["version"] = json!(2);
         h["id"] = json!(s.id);
         h["workspace"] = json!(root);
         h["agent_version"] = json!(env!("CARGO_PKG_VERSION"));
         h["prompt_id"] = json!(prompt);
-        s.line(h)?;
+        h["seq"] = json!(1);
+        h["time_ms"] = json!(now());
+        s.append(&h)?;
+        s.header = h;
         Ok(s)
     }
     pub fn resume(
@@ -159,7 +156,7 @@ impl Session {
         secrets: Redactor,
         p: &ModelConfig,
         prompt: &str,
-    ) -> Result<(Self, Vec<Record>, bool)> {
+    ) -> Result<(Self, Vec<Entry>, bool)> {
         let file = OpenOptions::new()
             .read(true)
             .append(true)
@@ -189,7 +186,7 @@ impl Session {
         }
         let mut valid = line.len() as u64;
         let mut records = Vec::new();
-        let (mut seq, mut run_id) = (1, 0);
+        let mut seq = 1;
         let mut incomplete = false;
         let mut bytes = vec![];
         loop {
@@ -209,40 +206,33 @@ impl Session {
                 return Err(Error::Msg("session sequence mismatch".into()));
             }
             seq += 1;
-            run_id = row["run_id"]
-                .as_u64()
-                .ok_or_else(|| Error::Msg("missing run id".into()))?;
-            records.push(serde_json::from_value(row)?)
+            let entry: Entry = serde_json::from_value(row)?;
+            records.push(entry);
         }
         incomplete |= records
             .last()
-            .is_some_and(|r| !matches!(r, Record::RunEnd { .. }));
+            .is_some_and(|r| !matches!(r.record, Record::RunEnd { .. }));
         let prompt_changed = h["prompt_id"] != prompt;
         Ok((
             Self {
                 id: id.into(),
                 file,
-                seq,
-                run_id,
+                header: h,
                 failed: false,
-                secrets,
                 prompt_changed,
             },
             records,
             incomplete,
         ))
     }
-    fn line(&mut self, mut value: Value) -> Result<()> {
+    pub fn write(&mut self, entry: &Entry) -> Result<()> {
+        self.append(entry)
+    }
+    fn append(&mut self, value: &impl serde::Serialize) -> Result<()> {
         if self.failed {
             return Err(Error::Msg(
                 "session log unavailable; restart or use --no-session".into(),
             ));
-        }
-        self.seq += 1;
-        value["seq"] = json!(self.seq);
-        value["time_ms"] = json!(now());
-        if self.run_id > 0 {
-            value["run_id"] = json!(self.run_id)
         }
         let mut bytes = serde_json::to_vec(&value)?;
         bytes.push(b'\n');
@@ -252,40 +242,7 @@ impl Session {
         }
         Ok(())
     }
-    pub fn append(&mut self, record: &Record) -> Result<()> {
-        if matches!(record, Record::RunStart { .. }) {
-            self.run_id += 1
-        }
-        // A prompt, tool argument or tool output can quote the configured
-        // credential. Redact payloads without rewriting event names or IDs.
-        let mut row = serde_json::to_value(record)?;
-        for field in ["input", "output", "error", "change"] {
-            if let Some(v) = row.get_mut(field) {
-                redact(v, &self.secrets)
-            }
-        }
-        if let Some(blocks) = row.get_mut("content").and_then(Value::as_array_mut) {
-            for block in blocks {
-                for field in ["text", "thinking", "input"] {
-                    if let Some(v) = block.get_mut(field) {
-                        redact(v, &self.secrets)
-                    }
-                }
-            }
-        }
-        self.line(row)
-    }
 }
-
-fn redact(v: &mut Value, key: &Redactor) {
-    match v {
-        Value::String(text) => key.apply(text),
-        Value::Array(a) => a.iter_mut().for_each(|x| redact(x, key)),
-        Value::Object(o) => o.values_mut().for_each(|x| redact(x, key)),
-        _ => (),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,21 +258,28 @@ mod tests {
         let id = s.id.clone();
         let open = || Session::resume(root, &id, root, keys(), &p, "v1");
         assert!(open().is_err());
-        s.append(&Record::RunStart {
-            input: "test YOUR_API_KEY".into(),
-            mode: "plain".into(),
-        })
+        let mut sequence = crate::trace::Sequence::resume(None);
+        s.write(&sequence.entry(
+            &Record::RunStart {
+                input: "test YOUR_API_KEY".into(),
+                mode: "plain".into(),
+            },
+            &keys(),
+        ))
         .unwrap();
         s.file.write_all(b"{\"seq\":3,").unwrap();
         drop(s);
         let (mut s, events, incomplete) = open().unwrap();
         assert!(incomplete);
         assert_eq!(events.len(), 1);
-        assert!(matches!(&events[0],Record::RunStart{input,..} if input=="test [redacted]"));
-        s.append(&Record::RunStart {
-            input: "recover".into(),
-            mode: "plain".into(),
-        })
+        assert!(matches!(&events[0].record,Record::RunStart{input,..} if input=="test [redacted]"));
+        s.write(&sequence.entry(
+            &Record::RunStart {
+                input: "recover".into(),
+                mode: "plain".into(),
+            },
+            &keys(),
+        ))
         .unwrap();
         drop(s);
         assert_eq!(open().unwrap().1.len(), 2);

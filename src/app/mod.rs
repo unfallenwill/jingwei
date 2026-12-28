@@ -1,7 +1,16 @@
 mod cli;
 pub(crate) use cli::Args;
-use jingwei::{session::Session, Agent, CancelToken, Effort, ModelConfig, Msg, Result, Settings};
-use std::path::PathBuf;
+use jingwei::{
+    session::Session, Agent, CancelToken, Effort, ModelConfig, Progress, Result, Settings,
+};
+use jingwei::{trace::Sequence, Entry};
+use std::{path::PathBuf, sync::Arc};
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Record(Arc<Entry>),
+    Progress(Progress),
+}
 
 pub struct AppConfig {
     pub settings: Settings,
@@ -10,6 +19,8 @@ pub struct AppConfig {
 }
 pub struct Conversation {
     agent: Agent,
+    sequence: Sequence,
+    pub history: Vec<Entry>,
     secrets: jingwei::Redactor,
     session: Option<Session>,
     pub warning: bool,
@@ -49,6 +60,7 @@ impl AppConfig {
     }
     pub fn open(&self, model: &ModelConfig, id: Option<&str>) -> Result<Conversation> {
         let mut agent = Agent::new(&self.root, model)?;
+        let mut history = vec![];
         let mut warning = false;
         let secrets = self.settings.redactor();
         let session = match (&self.directory, id) {
@@ -70,11 +82,14 @@ impl AppConfig {
                     &agent.prompt_id(),
                 )?;
                 warning = agent.restore(&records)? || incomplete;
+                history = records;
                 Some(session)
             }
         };
         Ok(Conversation {
             agent,
+            sequence: Sequence::resume(history.last()),
+            history,
             secrets,
             session,
             warning,
@@ -100,6 +115,25 @@ impl Conversation {
     pub fn context_size(&self) -> u64 {
         self.agent.config().context_size
     }
+    pub fn header(&self) -> serde_json::Value {
+        self.session
+            .as_ref()
+            .map(|s| s.header.clone())
+            .unwrap_or_else(|| jingwei::session::parameters(self.agent.config(), &self.secrets))
+    }
+    pub fn notice(&self) -> Option<String> {
+        let mut notes = vec![];
+        if self.session.is_none() {
+            notes.push("Session in memory")
+        }
+        if self.warning {
+            notes.push("Interrupted session, verify unfinished edits")
+        }
+        if self.session.as_ref().is_some_and(|s| s.prompt_changed) {
+            notes.push("Instructions changed")
+        }
+        (!notes.is_empty()).then(|| notes.join(" · "))
+    }
     pub fn banner(&self) -> String {
         let id = self
             .session
@@ -123,32 +157,25 @@ impl Conversation {
         task: &str,
         mode: &str,
         token: &CancelToken,
-        show: &(dyn Fn(Msg) + Send + Sync),
+        show: &(dyn Fn(Event) + Send + Sync),
     ) -> Result<String> {
         let session = &mut self.session;
         let redact = |text: &mut String| self.secrets.apply(text);
-        let display = |mut msg| {
-            match &mut msg {
-                Msg::Tool {
-                    name,
-                    summary,
-                    output,
-                } => {
-                    redact(name);
-                    redact(summary);
-                    redact(output)
-                }
-                Msg::Note { text, .. } => redact(text),
-                _ => (),
+        let display = |mut p: Progress| {
+            if let Progress::Text(t) = &mut p {
+                redact(t)
             }
-            show(msg)
+            show(Event::Progress(p))
         };
         self.agent
-            .run(task, mode, token, &display, &mut |event| {
-                if let Some(s) = session {
-                    s.append(event)?
-                }
-                Ok(())
+            .run(task, mode, token, &display, &mut |record| {
+                let entry = self.sequence.entry(record, &self.secrets);
+                let result = match session {
+                    Some(s) => s.write(&entry),
+                    None => Ok(()),
+                };
+                show(Event::Record(Arc::new(entry)));
+                result
             })
             .await
             .map_err(|mut e| {

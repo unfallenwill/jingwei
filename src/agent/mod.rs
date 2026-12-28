@@ -1,15 +1,13 @@
 mod context;
-mod event;
 mod prompt;
 use crate::{
     anthropic,
-    message::{Msg, Show},
     tools::{self, Workspace},
+    trace::{Progress, Show, WriteRecord},
     CancelToken, Error, ModelConfig, Result,
 };
+use crate::{Record, Status};
 use context::Context;
-use event::WriteRecord;
-pub use event::{Record, Status};
 use serde_json::Value;
 use std::{path::Path, sync::Arc, time::Instant};
 
@@ -47,10 +45,10 @@ impl Agent {
     pub fn prompt_id(&self) -> String {
         crate::digest(self.system.as_bytes())
     }
-    pub fn restore(&mut self, records: &[Record]) -> Result<bool> {
+    pub fn restore(&mut self, records: &[crate::Entry]) -> Result<bool> {
         self.context = Context::default();
         for r in records {
-            self.context.apply(r)?
+            self.context.apply(&r.record)?
         }
         self.workspace.lock().unwrap().clear_reads();
         Ok(self.context.recover())
@@ -145,10 +143,6 @@ impl Agent {
         {
             write(&trim)?;
             self.context.apply(&trim)?;
-            show(Msg::Note {
-                sev: crate::Sev::Warn,
-                text: "Trimmed earlier messages to fit context".into(),
-            });
         }
         let messages = &self.context.messages;
         let mut body = anthropic::body(&self.config, &self.system, messages);
@@ -164,7 +158,7 @@ impl Agent {
             })?;
             let start = Instant::now();
             let result = anthropic::request(&self.config, bytes.clone(), token, show).await;
-            show(Msg::Done);
+
             match result {
                 Ok(r) => {
                     let event = Record::Response {
@@ -189,6 +183,10 @@ impl Agent {
                     if !retry || attempt >= 3 {
                         return Err(e);
                     }
+                    show(Progress::Retrying {
+                        attempt: attempt + 1,
+                        limit: 3,
+                    });
                     tokio::select! {
                         _=token.cancelled()=>return Err(Error::Interrupted),
                         _=tokio::time::sleep(std::time::Duration::from_millis(250*attempt as u64))=>()
@@ -211,22 +209,37 @@ impl Agent {
             .ok_or_else(|| Error::Msg("missing tool id".into()))?
             .to_owned();
         let name = call["name"].as_str().unwrap_or_default().to_string();
-        let input = call["input"].clone();
         let start = Instant::now();
+        let mut error_kind = None;
+        let mut read_path = None;
         let (status, output, change) = if token.is_cancelled() {
             ("skipped", "cancelled before execution".into(), None)
         } else {
+            show(Progress::ToolStarted(id.clone()));
             let workspace = self.workspace.clone();
-            let (tool, args, cancel) = (name.clone(), input.clone(), token.clone());
-            // Wait for a definite write result even if cancellation arrives mid-edit.
+            let (args, cancel) = (call["input"].clone(), token.clone());
+            // A cancelled edit must still report the actual write outcome.
             let result = tokio::task::spawn_blocking(move || {
-                workspace.lock().unwrap().call(&tool, &args, &cancel)
+                workspace.lock().unwrap().call(&name, &args, &cancel)
             })
-            .await
-            .map_err(|_| Error::Msg("file operation failed; result unknown".into()))?;
+            .await;
             match result {
-                Ok((out, change)) => ("ok", out, change),
-                Err(e) => ("error", e, None),
+                Ok(Ok((output, change, path))) => {
+                    read_path = path;
+                    ("ok", output, change)
+                }
+                Ok(Err(e)) => {
+                    error_kind = e.kind.map(str::to_owned);
+                    ("error", e.text, None)
+                }
+                Err(_) => {
+                    error_kind = Some("unknown".into());
+                    (
+                        "error",
+                        "file operation failed; result unknown".into(),
+                        None,
+                    )
+                }
             }
         };
         let event = Record::ToolResult {
@@ -234,26 +247,16 @@ impl Agent {
             id,
             status: status.into(),
             duration_ms: ms(start),
-            output: output.clone(),
+            output,
             change,
+            error_kind,
+            read_path,
         };
         write(&event)?;
         self.context.apply(&event)?;
-        let summary = input["pattern"]
-            .as_str()
-            .or_else(|| input["path"].as_str())
-            .unwrap_or_default()
-            .to_string();
-        let summary = if status == "ok" {
-            summary
-        } else {
-            format!("{summary} ({status})")
-        };
-        show(Msg::Tool {
-            name,
-            summary,
-            output,
-        });
+        if matches!(&event,Record::ToolResult{error_kind:Some(k),..} if k=="unknown") {
+            return Err(Error::Msg("file operation failed; result unknown".into()));
+        }
         Ok(())
     }
 }

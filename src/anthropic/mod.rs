@@ -1,7 +1,7 @@
 mod stream;
 mod transport;
 use crate::{
-    message::{Msg, Show, Usage},
+    trace::{Progress, Show},
     CancelToken, Error, ModelConfig, Result,
 };
 use serde_json::{json, Value};
@@ -58,9 +58,6 @@ pub(crate) async fn request(
                 .as_array()
                 .cloned()
                 .ok_or_else(|| (Error::Msg("missing response content".into()), false))?;
-            for block in &content {
-                stream::display(block, show)
-            }
             Response {
                 content,
                 usage: v["usage"].clone(),
@@ -69,6 +66,6 @@ pub(crate) async fn request(
         }
         None => stream.finish().map_err(|e| (e, false))?,
     };
-    show(Msg::Usage(Usage::from_value(&response.usage)));
+
     Ok(response)
 }

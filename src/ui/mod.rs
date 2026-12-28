@@ -1,4 +1,20 @@
-pub use jingwei::{Msg, Sev, Usage};
+pub use jingwei::Usage;
+/// Severity of a note row (warnings scroll with the transcript).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sev {
+    Warn,
+    Err,
+}
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Banner(String),
+    Note { sev: Sev, text: String },
+    TaskBegin,
+    TaskEnd(Option<String>),
+    Event(crate::app::Event),
+}
+
 use std::env;
 use std::io::{self, IsTerminal};
 use std::time::Duration;
@@ -17,11 +33,6 @@ pub const PROMPT_GUTTER: &str = "❯ ";
 pub fn prompt_w() -> usize {
     disp_width(PROMPT_HEAD) + disp_width(PROMPT_GUTTER)
 }
-
-/// The gutter a fold's body hangs from — `│ ` — shared by both frontends
-/// so the block's visual grouping reads the same in the log and the TUI.
-/// Structural, not chromatic: it survives NO_COLOR and DIM-blind terminals.
-pub const FOLD_GUTTER: &str = "│ ";
 
 /// Backgrounds for short, high-attention signals. Warn is honey, Err is red.
 pub const WARN_BG: (u8, u8, u8) = (255, 220, 100);
@@ -42,20 +53,6 @@ pub fn paint(s: &str, bg: (u8, u8, u8), white: bool) -> String {
         )
     } else {
         s.into()
-    }
-}
-
-/// The one-line marker a *folded* reasoning block shows — the one form
-/// both frontends render: `▸ thought #3 · checking Cargo.toml first … +13`.
-/// Content beats counts for the expand-or-skip decision, so the collapsed
-/// marker previews the block's first line and names how much is hidden
-/// behind it. The state glyph lives here, not in the caller.
-pub fn thought_folded(n: usize, first: &str, more: usize) -> String {
-    let first = first.trim();
-    match (first.is_empty(), more) {
-        (true, _) => format!("▸ thought #{n}"),
-        (false, 0) => format!("▸ thought #{n} · {first}"),
-        (false, m) => format!("▸ thought #{n} · {first} … +{m}"),
     }
 }
 
@@ -119,20 +116,6 @@ impl ChannelSink {
 mod tests {
     use super::*;
     use crate::test_util::block_on;
-
-    #[test]
-    fn thought_folded_previews_content_and_counts_the_hidden() {
-        assert_eq!(
-            thought_folded(1, "half a thought", 0),
-            "▸ thought #1 · half a thought"
-        );
-        assert_eq!(
-            thought_folded(3, "step one", 13),
-            "▸ thought #3 · step one … +13"
-        );
-        // an empty first line previews nothing rather than a dangling dot
-        assert_eq!(thought_folded(2, "  ", 4), "▸ thought #2");
-    }
 
     #[test]
     fn elapsed_str_reads_clock_like_a_person() {
@@ -214,8 +197,8 @@ mod tests {
     fn channel_sink_forwards_messages_through_the_sender() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sink = ChannelSink::new(tx);
-        sink.show(Msg::Text("hi".into()));
-        sink.show(Msg::Done);
+        sink.show(Msg::Banner("hi".into()));
+        sink.show(Msg::TaskEnd(None));
         // drop the sink so the sender closes — otherwise `rx.recv().await`
         // would block forever, the test would hang, and the whole suite stalls.
         drop(sink);
@@ -226,8 +209,8 @@ mod tests {
             }
             out
         });
-        assert!(matches!(got[0], Msg::Text(ref t) if t == "hi"));
-        assert!(matches!(got.last(), Some(Msg::Done)));
+        assert!(matches!(got[0], Msg::Banner(ref t) if t == "hi"));
+        assert!(matches!(got.last(), Some(Msg::TaskEnd(None))));
     }
 
     #[test]

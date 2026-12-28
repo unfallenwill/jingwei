@@ -1,38 +1,15 @@
-//! TUI view: pure functions of the state. The REPL owns only a small pane at
-//! the bottom of the *primary* screen — [`pane`] renders it. The transcript
-//! is not a screen the app scrolls: finished rows are rendered once by
-//! [`flush_lines`] and appended above the pane into the terminal's own
-//! scrollback, where the wheel (and everything that was on screen before
-//! jingwei started) already works. [`browse`] renders the Ctrl-O overlay:
-//! the one full-screen view, on the alternate screen, that may scroll.
-//!
-//! Views never touch a terminal, a clock, or a random number; tests assert
-//! on the produced rows directly. Layout is three-faced by design ([`Lay`]):
-//! what is flushed into the scrollback wraps at the width it was flushed
-//! with and is then immutable — the wrap is baked, exactly like a shell's
-//! own output (a later resize cannot re-wrap it, only the next flush can) —
-//! the review overlay re-renders every frame and re-wraps at the live
-//! width, and the pane's live rows truncate to one physical row each,
-//! because they are previews, not record: a row that rewrites itself every
-//! frame owes the pane a predictable shape, not the whole line.
-//!
-//! Styling honors [`crate::ui::color_on`]: with NO_COLOR the same
-//! structure renders without color, exactly like the plain frontend.
-
-use super::model::{App, Completion, Fold, Mode, Row, THINK_TAIL_SHOWN};
+//! Conversation rows flush once. Only the bounded preview and activity
+//! area are repainted while the model or tools are running.
+use super::{
+    conversation::{clean, text},
+    model::{App, Completion, Row},
+};
 use crate::ui::{
-    color_on, disp_width, elapsed_str, prompt_w, thought_folded, truncate_cols, wrap_cols, Usage,
-    ERR_BG, FOLD_GUTTER, PROMPT_GUTTER, PROMPT_HEAD, WARN_BG,
+    color_on, disp_width, elapsed_str, prompt_w, truncate_cols, wrap_cols, Usage, ERR_BG,
+    PROMPT_GUTTER, PROMPT_HEAD, WARN_BG,
 };
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-
-/// How many body lines a *collapsed* tool tail shows before the "+N" marker.
-/// Small on purpose: the folded REPL shows a preview, Ctrl-O (or the plain
-/// log's 20-line echo) exists to see the rest.
-pub const TOOL_TAIL_SHOWN: usize = 3;
-
-// ---- the status bar's text (moved out of main.rs: view vocabulary, all of it)
 
 /// 26156 → "26.2k"; 2_600_000 → "2.6M"; small counts stay exact.
 fn humanize(n: u64) -> String {
@@ -55,91 +32,34 @@ fn cache_pct(total: &Usage) -> Option<f64> {
         .then(|| total.cache_read as f64 * 100.0 / read as f64)
 }
 
-/// The status bar's text within `max_w` display columns: the session's
-/// ledger, flush right, pure — so tests pin it directly.
-///
-/// The ledger answers "who am I talking to, how much room is left":
-/// model first (the banner already said it), then cache
-/// rate, then the ctx gauge — with the browse hint pinned. When
-/// nothing unpinned is left to shed, the bar truncates, keeping its
-/// one-physical-row law.
+/// Drop the leftmost segment first. The context gauge survives longest.
 pub fn bar_text(app: &App, max_w: usize) -> String {
-    let mut segs = bar_segs(app);
-    loop {
-        let r = segs
-            .iter()
-            .map(|s| s.content.clone())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        if r.is_empty() {
-            return String::new();
-        }
-        let rw = disp_width(&r);
-        if rw <= max_w || segs.iter().all(|s| s.pinned) {
-            // flush right: where the ledger has always sat
-            return if rw >= max_w {
-                truncate_cols(&r, max_w)
-            } else {
-                format!("{}{r}", " ".repeat(max_w - rw))
-            };
-        }
-        let i = segs
-            .iter()
-            .position(|s| !s.pinned)
-            .expect("an unpinned segment exists");
-        segs.remove(i);
-    }
-}
-
-/// One ledger segment: its text, and whether it may be shed when the pane
-/// narrows. Pinned: the browse hint.
-struct Seg {
-    content: String,
-    pinned: bool,
-}
-
-/// The bar's segments (see [`bar_text`]). They appear as their data
-/// arrives: no cache traffic — no cache rate; no read yet — no ctx
-/// gauge; unknown limits — no ctx gauge either.
-fn bar_segs(app: &App) -> Vec<Seg> {
-    let st = &app.status;
     let i = &app.info;
-    let mut right = vec![];
+    let mut parts = Vec::new();
     if !i.model.is_empty() {
-        right.push(Seg {
-            content: i.model.clone(),
-            pinned: false,
-        });
+        parts.push(i.model.clone())
     }
     if !i.effort.is_empty() {
-        right.push(Seg {
-            content: i.effort.into(),
-            pinned: false,
-        });
+        parts.push(i.effort.into())
     }
-    if let Some(p) = cache_pct(&st.total) {
-        right.push(Seg {
-            content: format!("cache {p:.2}%"),
-            pinned: false,
-        });
+    if let Some(p) = cache_pct(&app.status.total) {
+        parts.push(format!("cache {p:.2}%"))
     }
-    if i.context_limit > 0 && st.turn.context_in() > 0 {
-        right.push(Seg {
-            content: format!(
-                "ctx {}/{}",
-                humanize(st.turn.context_in()),
-                humanize(i.context_limit)
-            ),
-            pinned: false,
-        });
+    if i.context_limit > 0 && app.status.turn.context_in() > 0 {
+        parts.push(format!(
+            "ctx {}/{}",
+            humanize(app.status.turn.context_in()),
+            humanize(i.context_limit)
+        ))
     }
-    if app.mode == Mode::Browse {
-        right.push(Seg {
-            content: "browse: ↑↓ PgUp/PgDn g/G · Ctrl-O returns".into(),
-            pinned: true,
-        });
+    for index in 0..parts.len() {
+        let text = parts[index..].join(" · ");
+        let width = disp_width(&text);
+        if width <= max_w {
+            return format!("{}{text}", " ".repeat(max_w - width));
+        }
     }
-    right
+    String::new()
 }
 
 /// The inline pane: the only part of the primary screen jingwei draws.
@@ -165,75 +85,118 @@ pub struct Cursor {
     pub col: u16,
 }
 
-/// The Ctrl-O overlay: a full-screen unfolded review of the whole session.
-#[derive(Debug)]
-pub struct Screen {
-    pub lines: Vec<Line<'static>>,
-}
-
-impl Screen {
-    /// The plain text of each row, for assertions.
-    #[cfg(test)]
-    pub fn texts(&self) -> Vec<String> {
-        self.lines
-            .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.clone())
-                    .collect::<String>()
-            })
-            .collect()
-    }
-}
-
 /// One dim separator rule spanning the width — the pane's frame.
 fn rule(w: usize) -> Line<'static> {
     Line::from(Span::styled("─".repeat(w), dim()))
 }
 
-/// Render the pane `w` columns wide inside a screen `h` rows tall (the
-/// input block is capped to what fits). Row count varies with the state:
-/// the tail row appears while text streams, the input block grows one
-/// row per line being composed — and within a task the count only ever
-/// grows. Blank padding holds the pane at its high-water mark
-/// ([`Status::pane_floor`](super::model::Status::pane_floor)), so the
-/// bar keeps its row while folds swap tail rows for reserve. The reserve
-/// is blank: only a live, streaming block is ever drawn above the input.
+fn fit(s: &str, w: usize) -> String {
+    if w == 0 {
+        return String::new();
+    }
+    if disp_width(s) <= w {
+        s.into()
+    } else {
+        truncate_cols(s, w + 1)
+    }
+}
+
+fn tail(s: &str, w: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    if disp_width(s) <= w {
+        return s.to_owned();
+    }
+    if w == 0 {
+        return String::new();
+    }
+    let mut left = w - 1;
+    let mut start = s.len();
+    for (i, g) in s.grapheme_indices(true).rev() {
+        let n = disp_width(g);
+        if n > left {
+            break;
+        }
+        left -= n;
+        start = i;
+    }
+    format!("…{}", &s[start..])
+}
+
+fn activity(app: &App, w: usize, h: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![];
+    let Some(task) = &app.status.task else {
+        return lines;
+    };
+    let room = h.saturating_sub(4).min(6);
+    if room == 0 {
+        return lines;
+    }
+    let cap = room.saturating_sub(2);
+    if cap > 0 {
+        let comment;
+        let body = if task.preview.is_empty() {
+            comment = task
+                .comment
+                .map(|i| text(&app.trace.entries[i]))
+                .unwrap_or_default();
+            &comment
+        } else {
+            &task.preview
+        };
+        let mut parts = vec![];
+        for line in body.rsplit('\n') {
+            let suffix = tail(&clean(line), w * (cap + 1));
+            parts.extend(wrap_cols(&suffix, w).into_iter().rev().take(cap + 1));
+            if parts.len() > cap {
+                break;
+            }
+        }
+        let more = parts.len() > cap;
+        parts.truncate(cap);
+        parts.reverse();
+        if more {
+            parts[0] = truncate_cols(&format!("… {}", parts[0]), w)
+        }
+        lines.resize(cap - parts.len(), Line::default());
+        lines.extend(parts.into_iter().map(Line::from));
+    }
+    let phase = if app.cancel_sent {
+        "Cancelling"
+    } else {
+        &task.phase
+    };
+    let phase = phase.replace(char::is_control, " ");
+    let duration = format!(" · {}", elapsed_str(task.elapsed));
+    let space = w.saturating_sub(disp_width(&duration) + 2);
+    let label = if let Some((action, path)) = phase.split_once(' ') {
+        let rest = space.saturating_sub(disp_width(action) + 1);
+        format!("{action} {}", tail(path, rest))
+    } else {
+        phase
+    };
+    lines.push(Line::styled(
+        tail(&format!("◐ {}{duration}", fit(&label, space)), w),
+        head_style(),
+    ));
+    if room > 1 {
+        lines.push(Line::styled(
+            truncate_cols(&app.summary.stats(true), w),
+            dim(),
+        ))
+    }
+    lines
+}
+
 pub fn pane(app: &App, w: u16, h: u16) -> Pane {
     let w = w.max(8) as usize;
-    let mut lines: Vec<Line<'static>> = vec![];
-    think_tail(app, w, Lay::Pane, &mut lines);
-    if !app.partial.is_empty() {
-        lines.push(Line::from(truncate_cols(&app.partial, w)));
-    }
-    for _ in lines.len()..app.status.pane_floor {
-        lines.push(Line::from(""));
-    }
-    // The slash-command menu hangs above the top rule — between the
-    // live area (think tail, partial, padding) and the input frame.
-    // The input row stays at its row; the menu just overlays the rows
-    // above the frame, so the frame around the input never grows.
+    let mut lines = activity(app, w, h as usize);
     if let Some(c) = &app.completion {
-        lines.extend(menu_rows(c, w));
+        lines.extend(menu_rows(c, w))
     }
     lines.push(rule(w));
-
     let cursor = match &app.status.task {
-        // while a task runs, one locked row shows the task; no caret
-        Some(t) => {
-            let mut text = t.text.as_str();
-            let more = t.text.contains('\n');
-            if more {
-                text = t.text.split('\n').next().unwrap_or("");
-            }
-            let shown = truncate_cols(text, w.saturating_sub(prompt_w()));
-            let label = if more {
-                format!("{shown} …")
-            } else {
-                shown.to_string()
-            };
-            lines.push(prompt_line(&label, dim()));
+        Some(_) => {
+            lines.push(prompt_line("", dim()));
             None
         }
         None => {
@@ -387,35 +350,10 @@ fn line_window(line: &str, off: usize, avail: usize) -> (String, usize) {
     )
 }
 
-/// How a row may lay out its text — three modes, one fact. The pane's
-/// live rows truncate (rewritten every frame; previews keep the pane's
-/// geometry predictable); the transcript wraps at the flush width and
-/// is then baked (the scrollback is immutable, so it carries the whole
-/// line at *that* width, the way a shell's own output is); the review
-/// overlay wraps at the live width, re-wrapping on resize. One enum
-/// because the three modes are one fact with three faces.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Lay {
-    /// Truncate with an ellipsis: the pane's live preview rows, one
-    /// physical row each, rewritten freely.
-    Pane,
-    /// Wrap, baked at the flush-time width: what is printed once and never
-    /// rewritten.
-    Flush,
-    /// Wrap, re-rendered every frame at the live width.
-    Review,
-}
-
-/// Render transcript rows `from..` as they should land in the scrollback:
-/// wrapped at this width — the wrap is baked once, the way a shell's own
-/// output is. The caller only ever advances `from` past rows already
-/// flushed, so each row is rendered exactly once, with the fold state it
-/// has right now — what the ratchet has opened by then prints open, later
-/// folds print as markers.
 pub fn flush_lines(app: &App, w: usize, from: usize) -> Vec<Line<'static>> {
     let mut out = vec![];
     for row in &app.rows[from.min(app.rows.len())..] {
-        row_lines(row, w, &mut out, Lay::Flush);
+        row_lines(row, w, &mut out);
     }
     out
 }
@@ -427,7 +365,7 @@ pub fn flush_lines(app: &App, w: usize, from: usize) -> Vec<Line<'static>> {
 pub fn transcript_tail(app: &App, w: usize, n: usize) -> Vec<Line<'static>> {
     let mut out = vec![];
     for row in &app.rows {
-        row_lines(row, w, &mut out, Lay::Flush);
+        row_lines(row, w, &mut out);
     }
     if out.len() > n {
         out.split_off(out.len() - n)
@@ -436,90 +374,44 @@ pub fn transcript_tail(app: &App, w: usize, n: usize) -> Vec<Line<'static>> {
     }
 }
 
-/// Render the Ctrl-O overlay `w`×`h`: every fold open, the window over the
-/// rendered rows offset by the scroll position, the hint bar at the bottom.
-pub fn browse(app: &App, w: u16, h: u16) -> Screen {
-    let w = w.max(8) as usize;
-    let body = render_rows(app, w);
-    let area_h = (h as usize).saturating_sub(1);
-
-    // The visible window: the last `area_h` rendered rows, offset by the
-    // scroll position (rows scrolled up from the bottom). `Scroll::TOP`
-    // means "top" — clamped against the actual content.
-    let scroll = app.scroll.offset().min(body.len().saturating_sub(area_h));
-    let end = body.len() - scroll;
-    let start = end.saturating_sub(area_h);
-    let mut lines: Vec<Line<'static>> = body[start..end].to_vec();
-    while lines.len() < area_h {
-        lines.push(Line::from(""));
-    }
-    lines.push(status_row(app, w));
-    Screen { lines }
-}
-
-/// Flatten the transcript rows into rendered lines, expanding open folds.
-/// One transcript row may render as several lines (a fold's body); the
-/// scroll offset counts *rendered* lines, so what you see is what scrolls.
-fn render_rows(app: &App, w: usize) -> Vec<Line<'static>> {
-    let mut out = vec![];
-    for row in &app.rows {
-        row_lines(row, w, &mut out, Lay::Review);
-    }
-    if !app.partial.is_empty() {
-        for chunk in wrap_cols(&app.partial, w) {
-            out.push(Line::from(chunk));
-        }
-    }
-    think_tail(app, w, Lay::Review, &mut out);
-    out
-}
-
-/// Render one transcript row (with its fold, if any) into `out`.
-fn row_lines(row: &Row, w: usize, out: &mut Vec<Line<'static>>, lay: Lay) {
+fn row_lines(row: &Row, w: usize, out: &mut Vec<Line<'static>>) {
     match row {
-        // a multi-line task echoes as one row per line, the gutter
-        // aligning continuation lines — and wrapped chunks — under the
-        // prompt; only the pane's locked one-row preview truncates
         Row::Task(t) => {
             let avail = w.saturating_sub(prompt_w());
-            for (j, l) in t.split('\n').enumerate() {
-                if lay == Lay::Pane {
-                    let (head, gutter) = task_spans(j == 0);
-                    out.push(Line::from(vec![
-                        head,
-                        gutter,
-                        Span::raw(truncate_cols(l, avail)),
-                    ]));
-                    continue;
-                }
+            for (j, l) in clean(t).split('\n').enumerate() {
                 for (k, chunk) in wrap_cols(l, avail).into_iter().enumerate() {
                     let (head, gutter) = task_spans(j == 0 && k == 0);
-                    out.push(Line::from(vec![head, gutter, Span::raw(chunk)]));
+                    out.push(Line::from(vec![head, gutter, Span::raw(chunk)]))
                 }
             }
         }
-        Row::Line(l) => emit(out, l, w, lay, Style::default(), vec![]),
-        Row::Sep => out.push(Line::from("")),
-        // the fold travels inside the row: its kind is the variant arm the
-        // renderer is already in — there is nothing to disagree with
-        Row::Thought(f) => thought_lines(f, w, lay, out),
-        Row::Tool { head, fold } => {
-            // the head carries the fold-state glyph, like a thought marker:
-            // one left rail of ▸/▾ down the transcript, scan it to read
-            // the whole fold tree's state
-            fold_head(head, fold.expanded, w, out);
-            tool_lines(fold, w, lay, out);
+        Row::Sep => out.push(Line::default()),
+        Row::File(kind, path, note) => {
+            let cols = w.saturating_sub(disp_width(note) + 4);
+            let path = tail(&path.replace(char::is_control, " "), cols);
+            let gap = " ".repeat(cols.saturating_sub(disp_width(&path)));
+            out.push(Line::styled(
+                fit(&format!("{kind}  {path}{gap} {note}"), w),
+                head_style(),
+            ))
         }
-        Row::Note(sev, text) => {
-            let (bg, err) = match sev {
-                crate::ui::Sev::Warn => (WARN_BG, false),
-                crate::ui::Sev::Err => (ERR_BG, true),
+        Row::Line(t) | Row::Summary(t) | Row::Note(_, t) => {
+            let style = match row {
+                Row::Note(crate::ui::Sev::Err, _) => note_style(ERR_BG, true),
+                Row::Note(_, _) => note_style(WARN_BG, false),
+                Row::Summary(_) => dim(),
+                _ => Style::default(),
             };
-            emit(out, text, w, lay, note_style(bg, err), vec![]);
+            for l in clean(t).split('\n') {
+                out.extend(
+                    wrap_cols(l, w)
+                        .into_iter()
+                        .map(|s| Line::from(Span::styled(s, style))),
+                )
+            }
         }
     }
 }
-
 /// The task row's two lead spans: the prompt on the first physical row,
 /// blank alignment everywhere a continuation lands under it.
 fn task_spans(first: bool) -> (Span<'static>, Span<'static>) {
@@ -532,154 +424,6 @@ fn task_spans(first: bool) -> (Span<'static>, Span<'static>) {
         (Span::raw(" ".repeat(prompt_w())), Span::raw(""))
     }
 }
-
-/// A reasoning fold: its marker when closed, marker + full body when open.
-/// The open marker splits in two — the title is a header, its metadata a
-/// footnote — so the eye lands on "thought #3" and skips the counts. The
-/// body hangs from the shared fold gutter and leans italic: reasoning is
-/// the model's asides, not the answer.
-fn thought_lines(f: &Fold, w: usize, lay: Lay, out: &mut Vec<Line<'static>>) {
-    if f.expanded {
-        let n = f.lines();
-        let meta = format!(" · {n} line{}", if n == 1 { "" } else { "s" });
-        let meta = match f.duration {
-            Some(d) => format!("{meta} · {}", elapsed_str(d)),
-            None => meta,
-        };
-        let title = format!("▾ thought #{}", f.n);
-        let title_w = disp_width(&title);
-        out.push(Line::from(vec![
-            Span::styled(truncate_cols(&title, w), head_style()),
-            Span::styled(truncate_cols(&meta, w.saturating_sub(title_w)), dim()),
-        ]));
-        for l in f.body.lines() {
-            guttered(l, w, lay, thought_style(), out);
-        }
-    } else {
-        let mut all = f.body.lines();
-        let first = all.next().unwrap_or("");
-        let marker = thought_folded(f.n, first, all.count());
-        out.push(Line::from(Span::styled(truncate_cols(&marker, w), dim())));
-    }
-}
-
-/// A tool fold: the call is visible even folded — a short tail preview,
-/// the full output when open. Bodies hang from the same gutter as
-/// thoughts; the output is fact, so it stays upright (no italic).
-fn tool_lines(f: &Fold, w: usize, lay: Lay, out: &mut Vec<Line<'static>>) {
-    let all: Vec<&str> = f.body.lines().collect();
-    if f.expanded {
-        for l in all {
-            guttered(l, w, lay, dim(), out);
-        }
-    } else {
-        let shown = all.len().min(TOOL_TAIL_SHOWN);
-        for l in &all[..shown] {
-            guttered(l, w, lay, dim(), out);
-        }
-        if all.len() > shown {
-            guttered(
-                &format!("… +{} more lines", all.len() - shown),
-                w,
-                lay,
-                dim(),
-                out,
-            );
-        }
-    }
-}
-
-/// A fold's head lines: the state glyph on the rail, the head text beside
-/// it — wrapped, with continuation chunks indented to hang under the head
-/// text so a long command still reads as one call. The glyph's style *is*
-/// the state — dim when there is more hidden, bold when the body is open
-/// below.
-fn fold_head(head: &str, expanded: bool, w: usize, out: &mut Vec<Line<'static>>) {
-    let glyph = if expanded { "▾" } else { "▸" };
-    let gstyle = if expanded { head_style() } else { dim() };
-    let avail = w.saturating_sub(2);
-    let mut chunks = wrap_cols(head, avail).into_iter();
-    let first = chunks.next().unwrap_or_default();
-    out.push(Line::from(vec![
-        Span::styled(glyph, gstyle),
-        Span::raw(" "),
-        Span::styled(first, head_style()),
-    ]));
-    for chunk in chunks {
-        out.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(chunk, head_style()),
-        ]));
-    }
-}
-
-/// The live reasoning block: reasoning streams for seconds, and a frozen
-/// pane cannot tell "thinking" from "hung". So the pane (and the review
-/// overlay) show the block as it arrives — the number it will fold into,
-/// how long it has been running, and the tail that still moves. ThinkEnd
-/// folds it once, with its final state, into the transcript; the pane
-/// then falls back to blank reserve.
-fn think_tail(app: &App, w: usize, lay: Lay, out: &mut Vec<Line<'static>>) {
-    if app.think_buf.is_empty() {
-        return;
-    }
-    let all: Vec<&str> = app.think_buf.lines().collect();
-    let n = all.len().max(1);
-    let mut head = format!(
-        "◌ thought #{} · {n} line{}",
-        app.next_thought_n(),
-        if n == 1 { "" } else { "s" }
-    );
-    if let Some(d) = app.thinking_for() {
-        head.push_str(&format!(" · {}", elapsed_str(d)));
-    }
-    out.push(Line::from(Span::styled(truncate_cols(&head, w), dim())));
-    for l in all.iter().rev().take(THINK_TAIL_SHOWN).rev() {
-        guttered(l, w, lay, thought_style(), out);
-    }
-}
-
-/// One body line of a fold: the shared gutter, then the content — the
-/// structure that survives a DIM-blind terminal. A wrapped chunk keeps
-/// hanging from the gutter, so the block stays a block; only the pane's
-/// live tail cuts the line to one row.
-fn guttered(l: &str, w: usize, lay: Lay, style: Style, out: &mut Vec<Line<'static>>) {
-    let prefix = vec![Span::styled(FOLD_GUTTER, gutter_style())];
-    emit(
-        out,
-        l,
-        w.saturating_sub(disp_width(FOLD_GUTTER)),
-        lay,
-        style,
-        prefix,
-    );
-}
-
-/// One text row's content, with optional prefix spans: a fold gutter,
-/// a continuation indent, or nothing. Pane truncates; flush / review
-/// wrap. Folding the Pane vs other branches into one place is the
-/// whole point.
-fn emit(
-    out: &mut Vec<Line<'static>>,
-    text: &str,
-    avail: usize,
-    lay: Lay,
-    style: Style,
-    prefix: Vec<Span<'static>>,
-) {
-    if lay == Lay::Pane {
-        let mut spans = prefix;
-        spans.push(Span::styled(truncate_cols(text, avail), style));
-        out.push(Line::from(spans));
-        return;
-    }
-    for chunk in wrap_cols(text, avail) {
-        let mut spans = prefix.clone();
-        spans.push(Span::styled(chunk, style));
-        out.push(Line::from(spans));
-    }
-}
-
 /// The status bar row: [`bar_text`]'s ledger, dim, truncated to one
 /// physical row. Empty string when there is nothing to say.
 fn status_row(app: &App, w: usize) -> Line<'static> {
@@ -714,13 +458,6 @@ fn gutter_style() -> Style {
 fn dim() -> Style {
     Style::default().add_modifier(Modifier::DIM)
 }
-
-/// Reasoning renders as an aside: dimmed *and* italic — a second style
-/// axis, not a second hue, so the palette stays at two foreground colors.
-fn thought_style() -> Style {
-    Style::default().add_modifier(Modifier::DIM | Modifier::ITALIC)
-}
-
 fn head_style() -> Style {
     if color_on() {
         Style::default()
@@ -821,21 +558,6 @@ mod tests {
                     .collect::<String>()
             })
             .collect()
-    }
-
-    fn seeded() -> App {
-        let mut a = App::new();
-        for ev in [
-            Ev::Msg(Msg::TaskBegin("count files".into())),
-            Ev::Msg(Msg::Think("line one\nline two\nline three".into())),
-            Ev::Msg(Msg::ThinkEnd),
-            Ev::Msg(Msg::Text("found 3 files".into())),
-            Ev::Msg(Msg::Done),
-            Ev::Msg(Msg::TaskEnd),
-        ] {
-            update(&mut a, ev);
-        }
-        a
     }
 
     // ---- the status bar's text ----
@@ -963,137 +685,11 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn pane_pads_to_its_floor_so_the_bar_holds_its_row_through_a_fold() {
-        let mut a = App::new();
-        update(&mut a, Ev::Msg(Msg::TaskBegin("t".into())));
-        update(&mut a, Ev::Msg(Msg::Think("l1\nl2\nl3\nl4".into())));
-        let streaming = texts_of(&pane(&a, 80, 24).lines);
-        assert_eq!(
-            streaming.len(),
-            8,
-            "head + 3 tail rows + the 4-row frame: {streaming:?}"
-        );
-        assert!(streaming[0].starts_with('◌'), "{streaming:?}");
-
-        // the fold's tail is gone: the pane holds its height with blank
-        // reserve — the bar keeps its row, and nothing keeps streaming
-        // above the input once the thought has folded into the transcript
-        update(&mut a, Ev::Msg(Msg::ThinkEnd));
-        let folded = texts_of(&pane(&a, 80, 24).lines);
-        assert_eq!(
-            folded.len(),
-            8,
-            "the blank reserve holds the floor: {folded:?}"
-        );
-        assert!(
-            folded[..4].iter().all(|t| t.is_empty()),
-            "the reserve is blank, not the folded thought: {folded:?}"
-        );
-        assert!(
-            folded[4].starts_with("─────"),
-            "the frame follows: {folded:?}"
-        );
-
-        // idle keeps the reserve: the bar keeps its row at the bottom
-        // of the screen — no blank rows open under it when the task ends
-        update(&mut a, Ev::Msg(Msg::TaskEnd));
-        let idle = texts_of(&pane(&a, 80, 24).lines);
-        assert_eq!(idle.len(), 8, "idle keeps the reserve: {idle:?}");
-        assert!(
-            idle[..4].iter().all(|t| t.is_empty()),
-            "still blank when idle: {idle:?}"
-        );
-        assert!(
-            idle[5].starts_with("❯"),
-            "the idle prompt follows it: {idle:?}"
-        );
-        // the next task starts tight: the floor resets, so the pane
-        // collapses to its bare frame until the new task's thinking
-        // streams and raises the reserve again
-        update(&mut a, Ev::Msg(Msg::TaskBegin("next".into())));
-        assert_eq!(pane(&a, 80, 24).lines.len(), 4, "a new task starts tight");
-    }
-    #[test]
-    fn browse_hint_rides_the_ledgers_tail() {
-        let mut a = App::new();
-        informed(&mut a);
-        update(&mut a, key(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        let bar = bar_text(&a, 120);
-        assert!(
-            bar.ends_with("browse: ↑↓ PgUp/PgDn g/G · Ctrl-O returns"),
-            "{bar}"
-        );
-        // pinned: it survives widths that shed the whole ledger before it
-        let narrow = bar_text(&a, 48);
-        assert!(narrow.contains("Ctrl-O returns"), "{narrow}");
-    }
-
-    // ---- the transcript ----
-
-    #[test]
-    fn flushed_rows_fold_thoughts_and_tool_tails() {
-        let a = seeded();
-        let texts = texts_of(&flush_lines(&a, 80, 0));
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.contains("▸ thought #1 · line one … +2")),
-            "{texts:?}"
-        );
-        assert!(texts.iter().any(|t| t == "found 3 files"));
-        // the folded marker previews the first line and hides the rest
-        assert!(
-            texts
-                .iter()
-                .all(|t| !t.contains("line two") && !t.contains("line three")),
-            "body stays folded behind the preview: {texts:?}"
-        );
-    }
-
-    #[test]
-    fn open_thought_marker_splits_title_from_metadata_and_carries_duration() {
-        let mut a = App::new();
-        update(&mut a, Ev::Msg(Msg::TaskBegin("t".into())));
-        update(&mut a, Ev::Msg(Msg::Think("only line".into())));
-        for _ in 0..25 {
-            update(&mut a, Ev::Tick(super::super::model::TICK));
-        }
-        update(&mut a, Ev::Msg(Msg::ThinkEnd));
-        update(&mut a, key(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        let row = browse(&a, 80, 10)
-            .lines
-            .into_iter()
-            .find(|l| l.spans.iter().any(|sp| sp.content.contains("thought #1")))
-            .expect("marker rendered");
-        // title span carries no metadata; the metadata span carries the
-        // count (singular) and the measured duration
-        let title = &row.spans[0];
-        assert_eq!(title.content, "▾ thought #1");
-        assert!(
-            title
-                .style
-                .add_modifier
-                .contains(ratatui::style::Modifier::BOLD),
-            "title is a header"
-        );
-        let meta = row
-            .spans
-            .iter()
-            .map(|s| s.content.clone())
-            .collect::<String>();
-        assert!(
-            meta.contains("1 line · 3s"),
-            "singular, with duration: {meta}"
-        );
-    }
-
     #[test]
     fn transcript_tail_takes_the_last_rows_at_the_new_width() {
         let mut a = App::new();
         for i in 0..30 {
-            update(&mut a, Ev::Msg(Msg::Text(format!("row {i}\n"))));
+            update(&mut a, Ev::Msg(Msg::Banner(format!("row {i}"))));
         }
         // the newest `n` rows, in order
         assert_eq!(
@@ -1110,9 +706,9 @@ mod tests {
 
     #[test]
     fn flush_renders_only_the_suffix_once() {
-        let mut a = seeded();
+        let mut a = App::new();
         for i in 0..40 {
-            update(&mut a, Ev::Msg(Msg::Text(format!("row {i}\n"))));
+            update(&mut a, Ev::Msg(Msg::Banner(format!("row {i}"))));
         }
         let first = texts_of(&flush_lines(&a, 80, 0));
         assert_eq!(
@@ -1123,69 +719,6 @@ mod tests {
         let delta = texts_of(&flush_lines(&a, 80, a.rows.len() - 2));
         assert_eq!(delta.len(), 2, "only unflushed rows render: {delta:?}");
         assert!(delta.iter().any(|t| t == "row 39"));
-    }
-
-    #[test]
-    fn browse_shows_bodies_and_new_folds_arrive_closed() {
-        let mut a = seeded();
-        let flushed_then = a.rows.len();
-        update(&mut a, key(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        let texts = browse(&a, 80, 24).texts();
-        assert!(texts.iter().any(|t| t.contains("▾ thought #1 · 3 lines")));
-        assert!(
-            texts.iter().any(|t| t == "│ line one"),
-            "browse shows the body on the gutter"
-        );
-        assert_eq!(texts.len(), 24, "browse fills the screen");
-        assert!(texts.last().unwrap().contains("Ctrl-O returns"));
-        // back to the REPL: the scrollback is immutable; rows that arrive
-        // afterwards print as markers again until the next Ctrl-O
-        update(&mut a, key(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        update(&mut a, Ev::Msg(Msg::Think("after\n".into())));
-        update(&mut a, Ev::Msg(Msg::ThinkEnd));
-        let delta = texts_of(&flush_lines(&a, 80, flushed_then));
-        assert!(delta.iter().any(|t| t.contains("thought #2")), "{delta:?}");
-        assert!(
-            delta.iter().all(|t| t != "after"),
-            "new folds arrive closed: {delta:?}"
-        );
-    }
-
-    #[test]
-    fn collapsed_tool_shows_short_tail_expanded_shows_all() {
-        let mut a = App::new();
-        update(
-            &mut a,
-            Ev::Msg(Msg::Tool {
-                name: "Grep".into(),
-                summary: "^foo".into(),
-                output: (1..=10)
-                    .map(|i| i.to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            }),
-        );
-        let texts = texts_of(&flush_lines(&a, 80, 0));
-        assert!(
-            texts.iter().any(|t| t == "▸ [Grep] ^foo"),
-            "head carries the fold glyph: {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|t| t == "│ 1"),
-            "preview rides the gutter: {texts:?}"
-        );
-        assert!(texts.iter().any(|t| t == "│ … +7 more lines"), "{texts:?}");
-        update(&mut a, key(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        let texts = browse(&a, 80, 24).texts();
-        assert!(
-            texts.iter().any(|t| t == "│ 10"),
-            "expanded tail reaches the end"
-        );
-        assert!(texts.iter().all(|t| !t.contains("more lines")));
-        assert!(
-            texts.iter().any(|t| t == "▾ [Grep] ^foo"),
-            "glyph flips with the fold"
-        );
     }
 
     #[test]
@@ -1205,30 +738,11 @@ mod tests {
             })
         );
 
-        update(&mut a, Ev::Msg(Msg::Text("partial tail".into())));
+        update(&mut a, Ev::Msg(Msg::TaskBegin));
         let p = pane(&a, 80, 24);
-        let texts = texts_of(&p.lines);
-        assert_eq!(
-            texts[0], "partial tail",
-            "the streamed tail rides above the top rule"
-        );
-        assert_eq!(
-            p.cursor.as_ref().unwrap().row,
-            2,
-            "caret row follows the tail row"
-        );
-
-        update(&mut a, Ev::Msg(Msg::TaskBegin("busy\nsecond line".into())));
-        let p = pane(&a, 80, 24);
-        let texts = texts_of(&p.lines);
-        let locked = &texts[texts.len() - 3];
-        assert!(
-            locked.starts_with("❯ busy …"),
-            "multi-line task locks one row: {locked:?}"
-        );
-        assert!(p.cursor.is_none(), "no caret while the row is locked");
+        assert!(p.cursor.is_none());
+        assert!(!texts_of(&p.lines).iter().any(|t| t.contains("busy")));
     }
-
     #[test]
     fn menu_hangs_above_the_top_rule_and_leaves_the_frame_in_place() {
         // The slash-command menu grows the pane upward, not between the
@@ -1386,40 +900,11 @@ mod tests {
             })
         );
     }
-
-    #[test]
-    fn the_bar_still_shows_the_last_reading_after_a_done() {
-        let mut a = App::new();
-        informed(&mut a);
-        let u = Usage {
-            input: 2000,
-            cache_read: 43_000,
-            ..Usage::default()
-        };
-        update(&mut a, Ev::Msg(Msg::Usage(u)));
-        update(&mut a, Ev::Msg(Msg::Done));
-        // the fold is the request's closing; the gauge keeps reading the
-        // request it just finished — it must not blink
-        assert!(
-            bar_text(&a, BAR_W).contains("ctx 45.0k/1.0M"),
-            "{}",
-            bar_text(&a, BAR_W)
-        );
-        assert_eq!(a.status.turn, u, "the live reading survives the fold");
-    }
-
     #[test]
     fn pane_bar_is_the_ledger() {
-        let mut a = seeded();
+        let mut a = App::new();
         informed(&mut a);
-        update(
-            &mut a,
-            Ev::Msg(Msg::Usage(Usage {
-                input: 100,
-                output: 7,
-                ..Usage::default()
-            })),
-        );
+        a.status.turn.input = 100;
         let texts = texts_of(&pane(&a, 80, 24).lines);
         let bar = texts.last().unwrap();
         assert!(
@@ -1433,40 +918,15 @@ mod tests {
         );
         // the bar ignores task state entirely: working changes nothing it says
         let before = bar.clone();
-        update(&mut a, Ev::Msg(Msg::TaskBegin("run".into())));
+        update(&mut a, Ev::Msg(Msg::TaskBegin));
         update(&mut a, Ev::Tick(super::super::model::TICK));
         let after = texts_of(&pane(&a, 80, 24).lines).pop().unwrap();
         assert_eq!(after, before, "a running task leaves the ledger alone");
     }
-
-    #[test]
-    fn browse_scrolling_reveals_older_rows_and_clamps() {
-        let mut a = seeded();
-        for i in 0..40 {
-            update(&mut a, Ev::Msg(Msg::Text(format!("row {i}\n"))));
-        }
-        let bottom = browse(&a, 40, 6).texts();
-        assert!(bottom.iter().any(|t| t == "row 39"), "{bottom:?}");
-        update(&mut a, key(KeyCode::PageUp, KeyModifiers::NONE)); // enter browse, +10
-        update(&mut a, key(KeyCode::PageUp, KeyModifiers::NONE));
-        let top = browse(&a, 40, 6).texts();
-        assert!(
-            top.iter().any(|t| t == "row 19"),
-            "window moved up: {top:?}"
-        );
-        assert!(
-            !top.iter().any(|t| t == "row 38"),
-            "scrolled away from the tail: {top:?}"
-        );
-        // g clamps to top; Scroll::TOP never overflows the window math
-        update(&mut a, key(KeyCode::Char('g'), KeyModifiers::NONE));
-        let _ = browse(&a, 40, 6); // must not panic
-    }
-
     #[test]
     fn flushed_lines_wrap_within_the_width() {
         let mut a = App::new();
-        update(&mut a, Ev::Msg(Msg::Text(format!("{}\n", "x".repeat(200)))));
+        update(&mut a, Ev::Msg(Msg::Banner("x".repeat(200))));
         let texts = texts_of(&flush_lines(&a, 40, 0));
         assert!(
             texts.len() >= 5,
@@ -1481,118 +941,6 @@ mod tests {
             "nothing is ellipsized away: {texts:?}"
         );
     }
-
-    #[test]
-    fn long_lines_wrap_whole_in_flush_and_review() {
-        let long = format!("{} {}", "word".repeat(30), "精卫填海");
-        let mut a = App::new();
-        update(&mut a, Ev::Msg(Msg::Think(format!("{long}\n"))));
-        update(&mut a, Ev::Msg(Msg::ThinkEnd));
-        update(&mut a, Ev::Msg(Msg::Text(format!("{long}\n"))));
-        update(
-            &mut a,
-            Ev::Msg(Msg::Tool {
-                name: "Grep".into(),
-                summary: "long.txt".into(),
-                output: long.clone(),
-            }),
-        );
-
-        // flush: the wrap is baked at the flush-time width — the whole
-        // line lands, chunked; answer rows stand alone, body chunks hang
-        // from the fold's gutter, so the block still reads as a block.
-        // (Fold *markers* stay one row by design: a marker is a summary,
-        // the fold is the record.)
-        let flushed = texts_of(&flush_lines(&a, 40, 0));
-        assert!(flushed.iter().all(|t| disp_width(t) <= 40), "{flushed:?}");
-        let answer = flushed
-            .iter()
-            .filter(|t| {
-                !t.starts_with("│ ")
-                    && !t.contains("thought #")
-                    && !t.starts_with("▸")
-                    && !t.starts_with("▾")
-                    && !t.is_empty()
-            })
-            .cloned()
-            .collect::<String>();
-        assert_eq!(answer, long, "the answer wraps whole: {flushed:?}");
-        let body = flushed
-            .iter()
-            .filter_map(|t| t.strip_prefix("│ "))
-            .collect::<String>();
-        assert_eq!(
-            body, long,
-            "the folded tool tail wraps whole on the gutter: {flushed:?}"
-        );
-        assert!(
-            flushed.len() > a.rows.len(),
-            "a long row is now more than one physical row: {flushed:?}"
-        );
-
-        // review: the same ruler at the live width, re-wrapping per frame
-        update(&mut a, key(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        let texts = browse(&a, 40, 30).texts();
-        assert!(texts.iter().all(|t| disp_width(t) <= 40), "{texts:?}");
-        let rejoined = texts
-            .iter()
-            .filter_map(|t| t.strip_prefix("│ "))
-            .collect::<String>();
-        assert_eq!(
-            rejoined,
-            format!("{long}{long}"),
-            "thought and tool bodies wrap whole: {texts:?}"
-        );
-        let answer = texts
-            .iter()
-            .filter(|t| {
-                !t.starts_with("│ ")
-                    && !t.contains("thought #")
-                    && !t.starts_with("▸")
-                    && !t.starts_with("▾")
-                    && !t.is_empty()
-                    && !t.contains("browse:")
-            })
-            .cloned()
-            .collect::<String>();
-        assert_eq!(answer, long, "the answer wraps whole: {texts:?}");
-        assert!(
-            !texts[..texts.len() - 1].iter().any(|t| t.ends_with('…')),
-            "review never ellipsizes content (the status bar may still cut): {texts:?}"
-        );
-    }
-
-    #[test]
-    fn fold_hierarchy_is_structural_not_chromatic() {
-        // the claim of the gutter: strip every color and modifier and the
-        // block still reads as a block — DIM-blind terminals lose nothing
-        let _env = crate::test_util::env_lock();
-        std::env::set_var("NO_COLOR", "1");
-        let mut a = App::new();
-        update(&mut a, Ev::Msg(Msg::Think("reasoned".into())));
-        update(&mut a, Ev::Msg(Msg::ThinkEnd));
-        update(
-            &mut a,
-            Ev::Msg(Msg::Tool {
-                name: "Grep".into(),
-                summary: "foo".into(),
-                output: "a\nb".into(),
-            }),
-        );
-        update(&mut a, key(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        let texts = browse(&a, 80, 12).texts();
-        assert!(
-            texts.iter().any(|t| t.starts_with("▾ thought #1")),
-            "glyph survives: {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|t| t == "│ reasoned"),
-            "gutter survives: {texts:?}"
-        );
-        assert!(texts.iter().any(|t| t == "│ b"), "tool body too: {texts:?}");
-        std::env::remove_var("NO_COLOR");
-    }
-
     #[test]
     fn notes_render_without_background_when_color_is_off() {
         // the negative half of the color gate: NO_COLOR strips backgrounds
@@ -1618,67 +966,6 @@ mod tests {
         );
         std::env::remove_var("NO_COLOR");
     }
-
-    #[test]
-    fn live_thinking_streams_into_the_pane_and_never_flushes_early() {
-        let mut a = App::new();
-        update(&mut a, Ev::Msg(Msg::TaskBegin("refactor".into())));
-        update(
-            &mut a,
-            Ev::Msg(Msg::Think(
-                "step one\nstep two\nstep three\nstep four".into(),
-            )),
-        );
-        for _ in 0..10 {
-            update(&mut a, Ev::Tick(super::super::model::TICK));
-        }
-
-        // the pane shows the block as it arrives: its future number, its
-        // running clock, and the tail that still moves
-        let texts = texts_of(&pane(&a, 72, 24).lines);
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.starts_with("◌ thought #1 · 4 lines · 1s")),
-            "{texts:?}"
-        );
-        assert_eq!(
-            texts.iter().filter(|t| t.starts_with("│ step")).count(),
-            THINK_TAIL_SHOWN,
-            "only the tail moves: {texts:?}"
-        );
-        assert!(
-            !texts.iter().any(|t| t.contains("step one")),
-            "the head of the body is not bulk: {texts:?}"
-        );
-
-        // nothing of the block lands in the scrollback while it is live
-        let flushed = texts_of(&flush_lines(&a, 72, 0));
-        assert!(
-            flushed
-                .iter()
-                .all(|t| !t.contains("◌") && !t.contains("step")),
-            "the live block never flushes: {flushed:?}"
-        );
-
-        // browse reviews the live block too, wrapped
-        update(&mut a, key(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        let texts = browse(&a, 72, 12).texts();
-        assert!(
-            texts.iter().any(|t| t.contains("◌ thought #1")),
-            "{texts:?}"
-        );
-        update(&mut a, key(KeyCode::Char('o'), KeyModifiers::CONTROL));
-
-        // ThinkEnd folds it once, with its final state and measured duration
-        update(&mut a, Ev::Msg(Msg::ThinkEnd));
-        let texts = texts_of(&flush_lines(&a, 72, 0));
-        assert!(
-            texts.iter().any(|t| t == "▸ thought #1 · step one … +3"),
-            "folded once: {texts:?}"
-        );
-    }
-
     #[test]
     fn actions_still_flow_through() {
         let mut a = App::new();
@@ -1743,37 +1030,6 @@ mod tests {
             "the caret rides the window"
         );
     }
-
-    /// The review overlay shows the streaming partial — the same line the
-    /// pane shows live.
-    #[test]
-    fn the_review_overlay_shows_the_streaming_partial() {
-        let mut a = App::new();
-        update(&mut a, Ev::Msg(Msg::Text("partial tail".into())));
-        update(&mut a, key(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        let texts = browse(&a, 80, 12).texts();
-        assert!(texts.iter().any(|t| t == "partial tail"), "{texts:?}");
-    }
-
-    /// A task row in the pane's layout is a preview: one physical row per
-    /// line of the task, each cut to the width.
-    #[test]
-    fn a_task_row_in_the_pane_truncates_to_one_row_per_line() {
-        let mut out = vec![];
-        row_lines(&Row::Task("first\nsecond".into()), 40, &mut out, Lay::Pane);
-        let texts = texts_of(&out);
-        assert_eq!(texts.len(), 2, "one row per line of the task: {texts:?}");
-        assert!(
-            texts[0].starts_with("❯ "),
-            "the first line carries the prompt: {texts:?}"
-        );
-        assert_eq!(
-            texts[1],
-            format!("{}second", " ".repeat(prompt_w())),
-            "the continuation aligns: {texts:?}"
-        );
-    }
-
     /// A warning is not an error: it is not painted as one.
     #[test]
     fn a_warning_note_is_not_painted_like_an_error() {
@@ -1820,7 +1076,7 @@ mod tests {
     #[test]
     fn a_continuation_line_lines_up_under_the_prompt() {
         let mut a = App::new();
-        update(&mut a, Ev::Msg(Msg::TaskBegin("first\nsecond".into())));
+        a.rows.push(Row::Task("first\nsecond".into()));
         let texts = texts_of(&flush_lines(&a, 40, 0));
         assert_eq!(texts.len(), 2, "one row per line of the task: {texts:?}");
         assert!(
@@ -1834,51 +1090,8 @@ mod tests {
         );
     }
 
-    /// A long tool head wraps under its own text, so a long command still
-    /// reads as one call.
-    #[test]
-    fn a_long_tool_head_wraps_under_its_own_text() {
-        let mut a = App::new();
-        update(
-            &mut a,
-            Ev::Msg(Msg::Tool {
-                name: "Grep".into(),
-                summary: format!("$ {}", "echo ".repeat(20)),
-                output: "out".into(),
-            }),
-        );
-        let texts = texts_of(&flush_lines(&a, 40, 0));
-        assert!(
-            texts[0].starts_with("▸ [Grep]"),
-            "the head carries the glyph: {texts:?}"
-        );
-        assert!(
-            texts[1].starts_with("  "),
-            "the continuation hangs under the head: {texts:?}"
-        );
-        assert!(
-            !texts[1].starts_with("  ▸"),
-            "and carries no second glyph: {texts:?}"
-        );
-    }
-
-    /// A thought with no task behind it has no clock: the live head says
-    /// how much there is, not how long it has been.
-    #[test]
-    fn a_thought_with_no_task_shows_no_clock() {
-        let mut a = App::new();
-        update(&mut a, Ev::Msg(Msg::Think("musing".into())));
-        let texts = texts_of(&pane(&a, 72, 24).lines);
-        let head = texts
-            .iter()
-            .find(|t| t.starts_with("◌"))
-            .expect("the live block has a head");
-        assert!(head.starts_with("◌ thought #1 · 1 line"), "{head}");
-        assert!(!head.contains("· 0s"), "no clock without a task: {head}");
-    }
-
     /// With a terminal on stderr the styles carry their colors: the
-    /// prompt is blue and bold, the gutter grey, a fold's head yellow, and
+    /// prompt is blue and bold, the gutter grey, activity text yellow, and
     /// a note its background.
     #[cfg(unix)]
     #[test]
@@ -1904,7 +1117,7 @@ mod tests {
             assert_eq!(
                 head_style().fg,
                 Some(Color::Yellow),
-                "a fold's head is yellow"
+                "activity text is yellow"
             );
             assert!(
                 head_style().add_modifier.contains(Modifier::BOLD),

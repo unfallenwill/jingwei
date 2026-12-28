@@ -9,15 +9,6 @@ pub(super) struct Decoder {
     usage: serde_json::Map<String, Value>,
     reason: String,
 }
-pub(super) fn display(b: &Value, show: &Show<'_>) {
-    if let Some(s) = b["text"].as_str() {
-        show(Msg::Text(s.into()))
-    }
-    if let Some(s) = b["thinking"].as_str() {
-        show(Msg::Think(s.into()));
-        show(Msg::ThinkEnd)
-    }
-}
 impl Decoder {
     pub fn push(&mut self, v: Value, show: &Show<'_>) -> Result<()> {
         let invalid = || Error::Msg("invalid Anthropic stream".into());
@@ -31,12 +22,6 @@ impl Decoder {
                 };
                 if let Some(values) = usage.as_object() {
                     self.usage.extend(values.clone());
-                    show(Msg::Usage(Usage::from_value(&Value::Object(
-                        self.usage.clone(),
-                    ))));
-                    if let Some(n) = usage["output_tokens"].as_u64() {
-                        show(Msg::OutTokens(n))
-                    }
                 }
                 if let Some(s) = v["delta"]["stop_reason"].as_str() {
                     self.reason = s.to_owned()
@@ -51,11 +36,9 @@ impl Decoder {
                     return Err(invalid());
                 }
                 if block["type"] == "thinking" {
-                    show(Msg::Think(
-                        block["thinking"].as_str().unwrap_or_default().into(),
-                    ))
-                } else {
-                    display(block, show)
+                    show(Progress::Thinking)
+                } else if let Some(text) = block["text"].as_str() {
+                    show(Progress::Text(text.into()))
                 }
                 self.blocks.push(block.clone());
                 self.open = true;
@@ -70,9 +53,6 @@ impl Decoder {
                         b["input"] = serde_json::from_str(&self.partial)?;
                         self.partial.clear()
                     }
-                    if b["type"] == "thinking" {
-                        show(Msg::ThinkEnd)
-                    }
                     self.open = false;
                 } else {
                     let d = &v["delta"];
@@ -82,10 +62,7 @@ impl Decoder {
                     for k in ["text", "thinking", "signature"] {
                         if let Some(s) = d[k].as_str() {
                             if k == "text" {
-                                show(Msg::Text(s.into()))
-                            }
-                            if k == "thinking" {
-                                show(Msg::Think(s.into()))
+                                show(Progress::Text(s.into()))
                             }
                             if b[k].is_null() {
                                 b[k] = json!("")
