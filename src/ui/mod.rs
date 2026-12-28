@@ -23,18 +23,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) mod plain;
 pub(crate) mod tui;
-/// The prompt's gutter; [`prompt_w`] is derived, never restated.
-/// Just `❯` — no name prefix, the editor pane says where it is by where it sits.
-pub const PROMPT_HEAD: &str = "";
-pub const PROMPT_GUTTER: &str = "❯ ";
-
-/// Display columns the prompt occupies — computed from the strings above so
-/// editing the prompt cannot silently break alignment.
-pub fn prompt_w() -> usize {
-    disp_width(PROMPT_HEAD) + disp_width(PROMPT_GUTTER)
-}
-
 /// Backgrounds for short, high-attention signals. Warn is honey, Err is red.
+#[cfg(test)]
 pub const WARN_BG: (u8, u8, u8) = (255, 220, 100);
 pub const ERR_BG: (u8, u8, u8) = (198, 40, 40);
 
@@ -77,6 +67,15 @@ pub fn color_on() -> bool {
 }
 
 pub use crate::format::{disp_width, truncate_cols};
+
+/// The shared text hygiene every frontend applies to model content: control
+/// characters other than newlines become spaces, so nothing a model writes
+/// can reach a terminal as an escape sequence.
+pub fn clean_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
+        .collect()
+}
 
 /// Wrap to `max` display columns, grapheme-greedy: every chunk fits, no
 /// ellipsis — the review mode's ruler, where reading the whole line beats
@@ -122,14 +121,6 @@ mod tests {
         assert_eq!(elapsed_str(Duration::from_secs(3)), "3s");
         assert_eq!(elapsed_str(Duration::from_secs(59)), "59s");
         assert_eq!(elapsed_str(Duration::from_secs(63)), "1m03s");
-    }
-
-    #[test]
-    fn prompt_w_matches_the_strings_it_is_derived_from() {
-        assert_eq!(
-            prompt_w(),
-            disp_width(&format!("{PROMPT_HEAD}{PROMPT_GUTTER}"))
-        );
     }
 
     #[test]

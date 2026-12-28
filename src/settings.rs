@@ -309,6 +309,15 @@ impl Settings {
 #[derive(Clone)]
 pub struct Redactor(std::sync::Arc<[String]>);
 impl Redactor {
+    /// Match keys split across chunks before evicting old preview bytes.
+    pub fn apply_to_tail(&self, text: &mut String, budget: usize) {
+        self.apply(text);
+        let keep = budget.saturating_add(self.0.first().map_or(0, String::len));
+        if text.len() > keep.saturating_mul(2) {
+            let cut = text.floor_char_boundary(text.len() - keep);
+            text.drain(..cut);
+        }
+    }
     pub fn apply(&self, text: &mut String) {
         for key in self.0.iter() {
             if text.contains(key) {
@@ -412,5 +421,18 @@ mod tests {
         v["unknown"] = json!(true);
         assert!(load(&v).is_err());
         assert!(load(&json!({"default":"main","profiles":{}})).is_err());
+    }
+    #[test]
+    fn split_secrets_are_masked_even_after_trimming_long_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("settings.json");
+        std::fs::write(&config, include_str!("../settings.example.json")).unwrap();
+        let keys = Settings::load(&config).unwrap().redactor();
+        let mut text = format!("{}YOUR_API_", "精卫".repeat(9000));
+        keys.apply_to_tail(&mut text, 4096);
+        assert!(text.len() < 5000);
+        text.push_str("KEY");
+        keys.apply_to_tail(&mut text, 4096);
+        assert!(text.ends_with("[redacted]"));
     }
 }

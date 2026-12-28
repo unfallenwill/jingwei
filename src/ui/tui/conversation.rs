@@ -108,9 +108,7 @@ impl Summary {
 }
 
 pub fn clean(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
-        .collect()
+    crate::ui::clean_line(s)
 }
 pub fn text(e: &Entry) -> String {
     if let Record::Response { content, .. } = &e.record {
@@ -315,7 +313,7 @@ fn record(app: &mut App, e: Arc<Entry>, restoring: bool) {
             s.rows(&mut app.rows);
             if !restoring && *status == Status::Completed {
                 if let Some(i) = s.last_answer {
-                    app.rows.push(Row::Line(text(&app.trace.entries[i])));
+                    app.rows.push(Row::Markdown(app.trace.entries[i].clone()));
                 }
             }
             if matches!(status, Status::Failed | Status::MaxTurns) {
@@ -347,7 +345,12 @@ fn record(app: &mut App, e: Arc<Entry>, restoring: bool) {
             parts.push(elapsed_str(Duration::from_millis(*duration_ms)));
             app.rows.push(Row::Summary(parts.join(" · ")));
             app.rows.push(Row::Sep);
-            app.status.task = None;
+            if let Some(task) = &mut app.status.task {
+                task.recorded_end = true;
+                task.preview.clear();
+                task.comment = None;
+                task.phase = "Finishing".into();
+            }
         }
     }
 }
@@ -563,7 +566,7 @@ mod tests {
         key(&mut a, KeyCode::Esc);
         assert!(trace::render(&mut a, 60, 9)
             .iter()
-            .any(|l| l.to_string().starts_with('❯') && l.to_string().contains("Read file")));
+            .any(|l| l.to_string().starts_with('▸') && l.to_string().contains("Read file")));
         key(&mut a, KeyCode::Esc);
         assert_eq!(a.mode, Mode::Conversation);
         assert_eq!(rows(&a).matches("done").count(), 1);
@@ -622,6 +625,7 @@ mod tests {
         let mut a = begin();
         response(&mut a, 1, json!([{"type":"text","text":"earlier answer"}]));
         finish(&mut a, Status::Completed);
+        a.rows.clear(); // Release the transcript’s shared answer record before exporting the log.
         let mut history = a
             .trace
             .entries
@@ -731,5 +735,21 @@ mod tests {
                 .all(|l| l.width() <= w as usize && !l.to_string().contains('\x1b')));
             assert!(p.lines.iter().any(|l| l.to_string().contains("0s")));
         }
+    }
+
+    #[test]
+    fn input_unlocks_only_after_worker_exit_and_old_answer_survives_switch() {
+        let mut app = begin();
+        response(&mut app, 1, json!([{"type":"text","text":"**kept**"}]));
+        finish(&mut app, Status::Completed);
+        assert!(app.working());
+        update(&mut app, Ev::Paste("ignored".into()));
+        assert!(app.input.text.is_empty());
+        update(&mut app, Ev::Msg(Msg::TaskEnd(None)));
+        assert!(!app.working());
+        assert!(!rows(&app).contains("Interrupted"));
+        restore(&mut app, json!({}), vec![]);
+        assert!(app.trace.entries.is_empty());
+        assert!(rows(&app).contains("kept"));
     }
 }

@@ -488,3 +488,108 @@ fn disabled_and_unspecified_effort_omit_output_config() {
         assert!(r.get("output_config").is_none())
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tui_keeps_status_at_bottom_and_submits_only_explicit_commands() {
+    use std::{
+        fs::File,
+        os::fd::{AsRawFd, FromRawFd},
+        os::unix::process::CommandExt,
+    };
+    let f = Fixture::new(vec![answer()], 2);
+    let mut size = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let (mut master, mut slave) = (-1, -1);
+    // openpty returns two owned descriptors. Only the slave belongs in the child.
+    let (mut tty, slave) = unsafe {
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &size
+            ),
+            0
+        );
+        libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    let mut cmd = f.cmd();
+    cmd.arg("--no-session")
+        .env("NO_COLOR", "1")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave.try_clone().unwrap());
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut until = |keys: &[u8], needle: &str| {
+        tty.write_all(keys).unwrap();
+        let mut bytes = Vec::new();
+        let mut buf = [0; 8192];
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(4) {
+            let mut p = libc::pollfd {
+                fd: tty.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut p, 1, 100) } <= 0 {
+                continue;
+            }
+            let n = tty.read(&mut buf).unwrap();
+            bytes.extend_from_slice(&buf[..n]);
+            let output = String::from_utf8_lossy(&bytes);
+            if output.contains(needle) {
+                return;
+            }
+        }
+        panic!(
+            "missing {needle:?} after {keys:?}: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+    };
+    until(b"", "\x1b[6n");
+    until(b"\x1b[1;1R", "\x1b[22;3H");
+    until(b"/", "leave session");
+    until(b"\x1b", "\x1b[22;4H");
+    until(b"\x03", "\x1b[22;3H");
+    until(b"/", "leave session");
+    until(b"\r", "\x1b[22;3H");
+    until(b"a", "\x1b[22;4H");
+    until(b"\n", "\x1b[22;3H");
+    until(b"b", "\x1b[22;4H");
+    until(b"\x15", "\x1b[22;3H");
+    size.ws_row = 30;
+    assert_eq!(unsafe { libc::ioctl(master, libc::TIOCSWINSZ, &size) }, 0);
+    until(b"", "\x1b[28;3H");
+    size.ws_row = 3;
+    assert_eq!(unsafe { libc::ioctl(master, libc::TIOCSWINSZ, &size) }, 0);
+    until(b"", "\x1b[1;3H");
+    size.ws_row = 30;
+    assert_eq!(unsafe { libc::ioctl(master, libc::TIOCSWINSZ, &size) }, 0);
+    until(b"", "jingwei");
+    until(b"\x0f", "Trace");
+    until(b"\x0f", "\x1b[28;3H");
+    until(b"check\r", "done");
+    until(b"\x04", "\x1b[?2004l");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(f.requests.join().unwrap().len(), 1);
+    let mut flags = std::mem::MaybeUninit::uninit();
+    unsafe {
+        assert_eq!(libc::tcgetattr(slave.as_raw_fd(), flags.as_mut_ptr()), 0);
+        assert_ne!(flags.assume_init().c_lflag & libc::ICANON, 0);
+    }
+}

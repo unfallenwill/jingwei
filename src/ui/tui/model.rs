@@ -22,6 +22,10 @@ pub enum Mode {
 pub enum Row {
     Task(String),
     Line(String),
+    /// A model answer, rendered as Markdown: the shared record keeps the model's text,
+    /// kept raw — the view parses it at render time so a resize re-wraps it
+    /// and the transcript keeps the single authority it always had.
+    Markdown(std::sync::Arc<jingwei::Entry>),
     Summary(String),
     File(String, String, String),
     Note(Sev, String),
@@ -88,6 +92,7 @@ pub struct Info {
 
 #[derive(Clone, Debug)]
 pub struct Task {
+    pub recorded_end: bool,
     pub elapsed: Duration,
     pub phase: String,
     pub preview: String,
@@ -148,6 +153,7 @@ pub struct Completion {
     /// All candidates for this kind, after filtering by `prefix`.
     pub candidates: Vec<CompletionItem>,
     pub selected: usize,
+    pub explicit: bool,
 }
 
 impl Completion {
@@ -160,6 +166,7 @@ impl Completion {
             prefix: prefix.to_string(),
             candidates,
             selected: 0,
+            explicit: false,
         }
     }
 }

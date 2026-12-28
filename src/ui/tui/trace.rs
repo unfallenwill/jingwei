@@ -1,16 +1,17 @@
 //! Full-screen view of the current session. Selection is an absolute item
 //! index so reading an older operation survives new records arriving.
-use super::{conversation::clean, model::App};
+use super::{
+    conversation::clean,
+    model::App,
+    theme::{SELECTED, THEME},
+};
 use crate::ui::{truncate_cols, wrap_cols};
 use crossterm::event::KeyCode;
 use jingwei::{
     trace::{Item, Trace},
     Record,
 };
-use ratatui::{
-    style::{Modifier, Style},
-    text::Line,
-};
+use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 #[derive(Default, Debug, Clone)]
@@ -24,7 +25,33 @@ pub struct Navigation {
 pub struct Detail {
     item: usize,
     offset: usize,
-    layout: Option<(usize, Option<usize>, Vec<String>)>,
+    layout: Option<DetailLayout>,
+}
+#[derive(Debug, Clone)]
+struct DetailLayout {
+    width: usize,
+    end: Option<usize>,
+    rows: Vec<(usize, String)>,
+}
+impl DetailLayout {
+    fn new(text: &str, width: usize, end: Option<usize>) -> Self {
+        let mut pos = 0;
+        let mut rows = Vec::new();
+        for line in text.split('\n') {
+            for chunk in wrap_cols(line, width) {
+                let start = pos;
+                pos += chunk.len();
+                rows.push((start, chunk));
+            }
+            pos += 1;
+        }
+        Self { width, end, rows }
+    }
+    fn row_at(&self, pos: usize) -> usize {
+        self.rows
+            .partition_point(|(start, _)| *start <= pos)
+            .saturating_sub(1)
+    }
 }
 
 impl Navigation {
@@ -50,7 +77,7 @@ impl Navigation {
                 d.offset,
                 d.layout
                     .as_ref()
-                    .map_or(0, |(_, _, lines)| lines.len().saturating_sub(page)),
+                    .map_or(0, |layout| layout.rows.len().saturating_sub(page)),
             ),
             None => (current, len - 1),
         };
@@ -203,6 +230,35 @@ fn details(t: &Trace, i: &Item) -> String {
 fn field(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or("—").to_owned()
 }
+fn arrange(n: &mut Navigation, t: &Trace, w: usize, page: usize) {
+    n.page = page;
+    if let Some(d) = &mut n.detail {
+        let item = &t.items[d.item];
+        if d.layout
+            .as_ref()
+            .is_none_or(|l| (l.width, l.end) != (w, item.end))
+        {
+            let pos = d
+                .layout
+                .as_ref()
+                .and_then(|l| l.rows.get(d.offset))
+                .map_or(0, |r| r.0);
+            let layout = DetailLayout::new(&clean(&details(t, item)), w, item.end);
+            d.offset = layout.row_at(pos);
+            d.layout = Some(layout);
+        }
+        let rows = &d.layout.as_ref().unwrap().rows;
+        d.offset = d.offset.min(rows.len().saturating_sub(page));
+    } else {
+        let cur = n.cursor(t.items.len());
+        n.top = n
+            .top
+            .min(cur)
+            .max((cur + 1).saturating_sub(page))
+            .min(t.items.len().saturating_sub(page));
+    }
+}
+
 pub fn render(app: &mut App, width: u16, height: u16) -> Vec<Line<'static>> {
     let w = usize::from(width).max(1);
     let h = usize::from(height);
@@ -216,60 +272,51 @@ pub fn render(app: &mut App, width: u16, height: u16) -> Vec<Line<'static>> {
         field(h1, "wire_effort"),
         h1["id"].as_str().unwrap_or("in memory")
     );
-    let mut lines = vec![Line::styled(
-        truncate_cols(&clean(&title), w),
-        Style::default().add_modifier(Modifier::BOLD),
-    )];
+    let mut lines = vec![Line::styled(truncate_cols(&clean(&title), w), THEME.strong)];
     let page = h.saturating_sub(2);
-    n.page = page;
-    let hint = if let Some(d) = &mut n.detail {
-        let item = &t.items[d.item];
-        if d.layout
-            .as_ref()
-            .is_none_or(|(width, end, _)| (*width, *end) != (w, item.end))
-        {
-            let content = clean(&details(t, item))
-                .split('\n')
-                .flat_map(|l| wrap_cols(l, w))
-                .collect();
-            d.layout = Some((w, item.end, content));
-        }
-        let content = &d.layout.as_ref().unwrap().2;
-        d.offset = d.offset.min(content.len().saturating_sub(page));
+    arrange(n, t, w, page);
+    let n = &app.navigation;
+    let hint = if let Some(d) = &n.detail {
+        let rows = &d.layout.as_ref().unwrap().rows;
         lines.extend(
-            content
-                .iter()
+            rows.iter()
                 .skip(d.offset)
                 .take(page)
-                .cloned()
-                .map(Line::from),
+                .map(|(_, s)| Line::from(s.clone())),
         );
         "↑↓ Scroll · Esc Back · Ctrl+O Conversation"
     } else {
         let cur = n.cursor(t.items.len());
-        n.top = n
-            .top
-            .min(cur)
-            .max((cur + 1).saturating_sub(page))
-            .min(t.items.len().saturating_sub(page));
         for (j, item) in t.items.iter().enumerate().skip(n.top).take(page) {
             let sec = item.elapsed_ms / 1000;
-            let marker = if j == cur { "❯" } else { " " };
-            let text = format!(
-                "{marker} {:02}:{:02}  {}",
-                sec / 60,
-                sec % 60,
-                label(t, item)
-            );
-            let style = if j == cur {
-                Style::default().add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            lines.push(Line::styled(
-                truncate_cols(&text.replace(char::is_control, " "), w),
-                style,
+            let mark = if j == cur { SELECTED } else { "  " };
+            let time = format!("{:02}:{:02}  ", sec / 60, sec % 60);
+            let label = label(t, item).replace(char::is_control, " ");
+            let failed = matches!(
+                &t.entries[item.start].record,
+                Record::RunEnd {
+                    status: jingwei::Status::Failed,
+                    ..
+                }
+            ) || matches!(
+                item.end.map(|e| &t.entries[e].record),
+                Some(Record::RequestError { .. })
+            ) || matches!(item.end.map(|e|&t.entries[e].record),Some(Record::ToolResult{status,..}) if status=="error");
+            let mut spans = vec![Span::styled(mark, THEME.accent)];
+            let mut room = w.saturating_sub(2);
+            if room >= time.len() + 8 {
+                room -= time.len();
+                spans.push(Span::styled(time, THEME.muted));
+            }
+            if failed {
+                spans.push(Span::styled("! ", THEME.error));
+                room = room.saturating_sub(2);
+            }
+            spans.push(Span::styled(
+                truncate_cols(&label, room),
+                if j == cur { THEME.strong } else { THEME.text },
             ));
+            lines.push(Line::from(spans));
         }
         if t.items.is_empty() {
             lines.push(Line::from("No tasks yet"))
@@ -278,7 +325,18 @@ pub fn render(app: &mut App, width: u16, height: u16) -> Vec<Line<'static>> {
     };
     lines.resize(h.saturating_sub(1), Line::default());
     if h > 0 {
-        lines.push(Line::from(truncate_cols(hint, w)))
+        lines.push(Line::styled(truncate_cols(hint, w), THEME.muted))
     }
     lines
+}
+
+#[test]
+fn detail_reflow_preserves_the_source_position() {
+    let src = "one\n\n精卫填海\n0123456789";
+    let old = DetailLayout::new(src, 4, None);
+    let new = DetailLayout::new(src, 6, None);
+    let pos = old.rows[3].0;
+    assert_eq!(old.rows[3].1, "填海");
+    assert_eq!(new.rows[new.row_at(pos)].1, "精卫填");
+    assert_eq!(new.rows[new.row_at(old.rows[1].0)].1, "");
 }

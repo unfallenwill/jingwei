@@ -26,6 +26,11 @@ pub struct Conversation {
     pub warning: bool,
 }
 impl AppConfig {
+    pub fn preview_filter(&self) -> impl Fn(&mut String, usize) {
+        let keys = self.settings.redactor();
+        move |text, budget| keys.apply_to_tail(text, budget.max(4096))
+    }
+
     pub fn redact_history(&self, history: &mut [String]) {
         let keys = self.settings.redactor();
         for line in history {

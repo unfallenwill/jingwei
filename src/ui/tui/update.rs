@@ -4,7 +4,10 @@
 //! history recall, scroll clamping, follow-the-tail, Trace navigation — is
 //! unit-tested without a terminal.
 
-use super::model::{App, Completion, CompletionItem, CompletionKind, Mode, Row, Task};
+use super::input::*;
+use super::model::{App, Mode, Row, Task};
+#[cfg(test)]
+use super::model::{CompletionItem, CompletionKind};
 use crate::ui::Msg;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::time::Duration;
@@ -38,7 +41,8 @@ pub fn update(app: &mut App, ev: Ev) -> Action {
             // pasted line breaks are content now; while a task runs the
             // editor is locked
             if !app.working() && app.mode == Mode::Conversation {
-                input_insert(app, &p);
+                let p = p.replace("\r\n", "\n").replace('\r', "\n");
+                input_insert(app, &crate::ui::clean_line(&p));
             }
             Action::None
         }
@@ -57,7 +61,9 @@ fn msg(app: &mut App, m: Msg) -> Action {
     match m {
         Msg::Banner(b) => app.rows.push(Row::Line(b)),
         Msg::TaskBegin => {
+            app.summary = Default::default();
             app.status.task = Some(Task {
+                recorded_end: false,
                 elapsed: Duration::ZERO,
                 phase: "Waiting for model".into(),
                 preview: String::new(),
@@ -74,7 +80,7 @@ fn msg(app: &mut App, m: Msg) -> Action {
                     app.rows.push(Row::Note(crate::ui::Sev::Err, reason))
                 }
             }
-            if app.status.task.take().is_some() {
+            if app.status.task.take().is_some_and(|t| !t.recorded_end) {
                 super::conversation::interrupted(app)
             }
             app.cancel_sent = false;
@@ -95,158 +101,6 @@ fn key(app: &mut App, k: KeyEvent) -> Action {
         Mode::Conversation => input_mode(app, k),
         Mode::Trace => browse_mode(app, k),
     }
-}
-
-/// What the menu should currently offer — derived from the input text.
-/// Returns `None` when the menu should hide (regular task, complete
-/// command with no args expected). The `String` is the substring the
-/// menu is filtering on: the last whitespace-separated word of the
-/// relevant position (or `""` when the user just typed a space).
-pub fn detect_completion(text: &str) -> Option<(CompletionKind, String)> {
-    let text = text.trim_start();
-    if text.is_empty() || !text.starts_with('/') {
-        return None;
-    }
-    let body = &text[1..];
-    let trimmed = body.trim_end();
-    let trailing_space = body.len() > trimmed.len();
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-
-    if tokens.is_empty() {
-        // `/` alone or with trailing whitespace: list every command.
-        return Some((CompletionKind::Command, String::new()));
-    }
-
-    let cmd = tokens[0];
-    let rest = tokens.len() - 1;
-
-    let argument = if cmd == "effort" {
-        CompletionKind::EffortArg
-    } else {
-        CompletionKind::ModelArg
-    };
-    match cmd {
-        // Commands that take no arguments: once the user has typed the
-        // full name (and a trailing space, signalling they mean it),
-        // the menu closes — there is nothing to complete.
-        "quit" | "help" if trailing_space || rest >= 1 => None,
-        // `/model [arg]` — one optional model key.
-        "model" | "effort" => match (rest, trailing_space) {
-            (0, false) => Some((CompletionKind::Command, cmd.to_string())),
-            (0, true) => Some((argument, String::new())),
-            (1, false) => Some((argument, tokens[1].to_string())),
-            (1, true) => None,
-            _ => None,
-        },
-        // Unknown command being typed: keep offering command names as
-        // long as the user has not yet typed a space.
-        other => {
-            if trailing_space {
-                None
-            } else {
-                Some((CompletionKind::Command, other.to_string()))
-            }
-        }
-    }
-}
-
-/// Sync `app.completion` with what the input currently asks for.
-/// `candidates_for` supplies the filtered list for whatever
-/// kind/prefix the menu now shows; the closure captures settings so
-/// `App` stays pure of its own devices.
-///
-/// Selection is preserved across same-kind+same-prefix refreshes (so
-/// typing the next letter of a filter does not reset the highlight);
-/// any change in kind, or in prefix, resets selection to the top — what
-/// the user is now looking for is different.
-pub fn set_completion(
-    app: &mut App,
-    kind: CompletionKind,
-    prefix: &str,
-    candidates: Vec<CompletionItem>,
-) {
-    let prefix = prefix.to_string();
-    match app.completion.as_mut() {
-        Some(c) if c.kind == kind && c.prefix == prefix => {
-            c.candidates = candidates;
-            if c.selected >= c.candidates.len() {
-                c.selected = if c.candidates.is_empty() {
-                    0
-                } else {
-                    c.candidates.len() - 1
-                };
-            }
-        }
-        _ => {
-            app.completion = Some(Completion::new(kind, &prefix, candidates));
-        }
-    }
-}
-
-/// Hide the menu — Esc, or any input that has decided completion is no
-/// longer relevant.
-pub fn dismiss_completion(app: &mut App) {
-    app.completion = None;
-}
-
-/// Move the highlight one row up (wrapping); no-op when the menu is
-/// empty.
-pub fn completion_up(app: &mut App) {
-    if let Some(c) = app.completion.as_mut() {
-        if !c.candidates.is_empty() {
-            c.selected = (c.selected + c.candidates.len() - 1) % c.candidates.len();
-        }
-    }
-}
-
-/// Move the highlight one row down (wrapping); no-op when empty.
-pub fn completion_down(app: &mut App) {
-    if let Some(c) = app.completion.as_mut() {
-        if !c.candidates.is_empty() {
-            c.selected = (c.selected + 1) % c.candidates.len();
-        }
-    }
-}
-
-/// Apply the highlighted completion: replace the prefix the menu is
-/// filtering on with the candidate's `insert` text, optionally append a
-/// trailing space, and leave the caret at the end of what was just
-/// inserted. Returns whether anything happened — the caller can ignore
-/// it (Tab when nothing is selected is just a no-op).
-pub fn apply_completion(app: &mut App) -> bool {
-    let Some(c) = app.completion.as_ref() else {
-        return false;
-    };
-    let Some(item) = c.candidates.get(c.selected).cloned() else {
-        return false;
-    };
-    let prefix = c.prefix.clone();
-
-    // The prefix lives at the caret. For command completion the prefix
-    // starts after the leading `/`; for arg completion it starts after
-    // the last whitespace. Both are exactly `prefix.len()` bytes back
-    // from the caret — provided the menu has been kept in sync with
-    // the input, which `set_completion` (called after every key event)
-    // enforces.
-    let cur = app.input.caret();
-    let replace_start = cur.saturating_sub(prefix.len());
-    let trailing_space = item.trailing_space;
-
-    let mut new_text = String::with_capacity(app.input.text.len() + item.insert.len() + 1);
-    new_text.push_str(&app.input.text[..replace_start]);
-    new_text.push_str(&item.insert);
-    if trailing_space {
-        new_text.push(' ');
-    }
-    new_text.push_str(&app.input.text[cur..]);
-    app.input.text = new_text;
-    app.input.cursor = replace_start + item.insert.len() + if trailing_space { 1 } else { 0 };
-
-    // The TUI loop's next refresh recomputes the menu from the new
-    // input. We drop the stale one now so a highlighted row does not
-    // linger one keystroke behind.
-    app.completion = None;
-    true
 }
 
 fn ctrl_c_ladder(app: &mut App) -> Action {
@@ -292,8 +146,10 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
                 completion_down(app);
                 return Action::None;
             }
-            KeyCode::Enter => {
-                // Enter still submits; if a row is highlighted, apply it first.
+            KeyCode::Enter
+                if k.modifiers.is_empty()
+                    && app.completion.as_ref().is_some_and(|c| c.explicit) =>
+            {
                 apply_completion(app);
             }
             _ => {}
@@ -328,6 +184,11 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
         }
         KeyCode::Enter => {
             let line = app.input.text.trim().to_string();
+            if line == "/" {
+                input_clear(app);
+                dismiss_completion(app);
+                return Action::None;
+            }
             if line.is_empty() {
                 return Action::None;
             }
@@ -461,95 +322,6 @@ fn browse_mode(app: &mut App, k: KeyEvent) -> Action {
 fn browse(app: &mut App) {
     app.navigation.detail = None;
     app.mode = Mode::Trace;
-}
-
-// ---- the line editor --------------------------------------------------------
-//
-// All ops work in place on byte offsets taken from `Input::caret` — no
-// prefix/suffix clones, no format!-reassembly: one allocation at most (the
-// growth of the String itself).
-
-/// Byte offset of the start of the grapheme before `i` (0 at the front).
-fn prev_grapheme_start(text: &str, i: usize) -> usize {
-    use unicode_segmentation::UnicodeSegmentation;
-    text[..i]
-        .grapheme_indices(true)
-        .next_back()
-        .map_or(0, |(s, _)| s)
-}
-
-/// Byte offset just past the grapheme at `i` (`i` when at the end).
-fn next_grapheme_end(text: &str, i: usize) -> usize {
-    use unicode_segmentation::UnicodeSegmentation;
-    text[i..].graphemes(true).next().map_or(i, |g| i + g.len())
-}
-
-fn input_insert(app: &mut App, s: &str) {
-    let i = app.input.caret();
-    app.input.text.insert_str(i, s);
-    app.input.cursor = i + s.len();
-}
-
-fn input_clear(app: &mut App) {
-    app.input.text.clear();
-    app.input.cursor = 0;
-}
-
-fn delete_grapheme_back(app: &mut App) {
-    let i = app.input.caret();
-    let start = prev_grapheme_start(&app.input.text, i);
-    app.input.text.replace_range(start..i, "");
-    app.input.cursor = start;
-}
-
-fn delete_grapheme_forward(app: &mut App) {
-    let i = app.input.caret();
-    let end = next_grapheme_end(&app.input.text, i);
-    app.input.text.replace_range(i..end, "");
-}
-
-/// Move by whole graphemes; `d` is -1 (left) or 1 (right).
-fn move_cursor(app: &mut App, d: i32) {
-    let i = app.input.caret();
-    app.input.cursor = if d < 0 {
-        prev_grapheme_start(&app.input.text, i)
-    } else {
-        next_grapheme_end(&app.input.text, i)
-    };
-}
-
-/// Ctrl-W: kill the previous word together with the whitespace before it —
-/// repeated presses eat the line word by word.
-fn delete_word_back(app: &mut App) {
-    let i = app.input.caret();
-    let before = &app.input.text[..i];
-    let cut = before.trim_end().rfind(char::is_whitespace).unwrap_or(0);
-    app.input.text.replace_range(cut..i, "");
-    app.input.cursor = cut;
-}
-
-fn history(app: &mut App, d: i32) {
-    let h = &mut app.input.history;
-    if h.is_empty() {
-        return;
-    }
-    if app.input.draft.is_none() {
-        app.input.draft = Some(app.input.text.clone());
-    }
-    let max = h.len();
-    let pos = app.input.hist_pos.min(max);
-    let next = if d < 0 {
-        pos.saturating_sub(1)
-    } else {
-        (pos + 1).min(max)
-    };
-    app.input.hist_pos = next;
-    app.input.text = if next == max {
-        app.input.draft.clone().unwrap_or_default()
-    } else {
-        h[next].clone()
-    };
-    app.input.cursor = app.input.text.len();
 }
 
 #[cfg(test)]

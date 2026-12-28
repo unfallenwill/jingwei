@@ -4,11 +4,9 @@ use super::{
     conversation::{clean, text},
     model::{App, Completion, Row},
 };
-use crate::ui::{
-    color_on, disp_width, elapsed_str, prompt_w, truncate_cols, wrap_cols, Usage, ERR_BG,
-    PROMPT_GUTTER, PROMPT_HEAD, WARN_BG,
-};
-use ratatui::style::{Color, Modifier, Style};
+use super::{markdown, theme::*};
+use crate::ui::{disp_width, elapsed_str, truncate_cols, wrap_cols, Usage};
+
 use ratatui::text::{Line, Span};
 
 /// 26156 → "26.2k"; 2_600_000 → "2.6M"; small counts stay exact.
@@ -37,7 +35,7 @@ pub fn bar_text(app: &App, max_w: usize) -> String {
     let i = &app.info;
     let mut parts = Vec::new();
     if !i.model.is_empty() {
-        parts.push(i.model.clone())
+        parts.push(i.model.replace(char::is_control, " "))
     }
     if !i.effort.is_empty() {
         parts.push(i.effort.into())
@@ -53,7 +51,7 @@ pub fn bar_text(app: &App, max_w: usize) -> String {
         ))
     }
     for index in 0..parts.len() {
-        let text = parts[index..].join(" · ");
+        let text = parts[index..].join(SEPARATOR);
         let width = disp_width(&text);
         if width <= max_w {
             return format!("{}{text}", " ".repeat(max_w - width));
@@ -87,7 +85,7 @@ pub struct Cursor {
 
 /// One dim separator rule spanning the width — the pane's frame.
 fn rule(w: usize) -> Line<'static> {
-    Line::from(Span::styled("─".repeat(w), dim()))
+    Line::from(Span::styled(RULE.repeat(w), THEME.subtle))
 }
 
 fn fit(s: &str, w: usize) -> String {
@@ -127,7 +125,7 @@ fn activity(app: &App, w: usize, h: usize) -> Vec<Line<'static>> {
     let Some(task) = &app.status.task else {
         return lines;
     };
-    let room = h.saturating_sub(4).min(6);
+    let room = h.saturating_sub(4).min(PREVIEW_LINES + 2);
     if room == 0 {
         return lines;
     }
@@ -167,109 +165,121 @@ fn activity(app: &App, w: usize, h: usize) -> Vec<Line<'static>> {
     };
     let phase = phase.replace(char::is_control, " ");
     let duration = format!(" · {}", elapsed_str(task.elapsed));
-    let space = w.saturating_sub(disp_width(&duration) + 2);
+    let space = w.saturating_sub(if w >= disp_width(&duration) + 4 {
+        disp_width(&duration) + 2
+    } else {
+        2
+    });
     let label = if let Some((action, path)) = phase.split_once(' ') {
         let rest = space.saturating_sub(disp_width(action) + 1);
         format!("{action} {}", tail(path, rest))
     } else {
         phase
     };
-    lines.push(Line::styled(
-        tail(&format!("◐ {}{duration}", fit(&label, space)), w),
-        head_style(),
-    ));
+    let mut activity = vec![Span::styled(format!("{ACTIVITY} "), THEME.active)];
+    let label = fit(&label, space);
+    let (verb, target) = label.split_at(label.find(' ').unwrap_or(label.len()));
+    activity.push(Span::styled(verb.to_owned(), THEME.strong));
+    activity.push(Span::raw(target.to_owned()));
+    if w >= disp_width(&duration) + 4 {
+        activity.push(Span::styled(duration, THEME.muted));
+    }
+    lines.push(Line::from(activity));
     if room > 1 {
         lines.push(Line::styled(
             truncate_cols(&app.summary.stats(true), w),
-            dim(),
+            THEME.muted,
         ))
     }
     lines
 }
 
 pub fn pane(app: &App, w: u16, h: u16) -> Pane {
-    let w = w.max(8) as usize;
-    let mut lines = activity(app, w, h as usize);
-    if let Some(c) = &app.completion {
-        lines.extend(menu_rows(c, w))
+    let w = w.max(1) as usize;
+    let h = h.max(1) as usize;
+    let mut lines = activity(app, w, h);
+    if h > 4 {
+        if let Some(c) = &app.completion {
+            lines.extend(menu_rows(c, w, (h - 4).min(MENU_ROWS)))
+        }
     }
-    lines.push(rule(w));
+    if h >= 4 {
+        lines.push(rule(w));
+    }
     let cursor = match &app.status.task {
-        Some(_) => {
-            lines.push(prompt_line("", dim()));
+        Some(task) => {
+            if h == 1 {
+                lines.push(Line::from(fit(&clean(&task.phase), w)));
+            } else {
+                lines.push(Line::from(prompt(true, w)));
+            }
             None
         }
         None => {
             // leave room for tail + two rules + the bar + the menu
-            let cap = (h as usize).saturating_sub(lines.len() + 2).max(1);
+            let cap = h.saturating_sub(lines.len() + 2).max(1);
             let (rows, caret_row, caret_col) = input_rows(app, w, cap);
             let caret_row = lines.len() + caret_row;
             lines.extend(rows);
             Some(Cursor {
                 row: caret_row as u16,
-                col: caret_col as u16,
+                col: caret_col.min(w - 1) as u16,
             })
         }
     };
 
-    lines.push(rule(w));
-    lines.push(status_row(app, w));
+    if h >= 3 {
+        lines.push(rule(w));
+    }
+    if h >= 2 {
+        lines.push(status_row(app, w));
+    }
     Pane { lines, cursor }
 }
 
-/// Render the slash-command menu as up to [`MENU_ROWS`] rows of
-/// `label · description`, with the highlighted row painted bold. An
-/// empty candidate list yields one placeholder row ("no matches"),
-/// so the menu does not silently vanish on a typo.
-fn menu_rows(c: &Completion, w: usize) -> Vec<Line<'static>> {
-    let mut out: Vec<Line<'static>> = vec![];
+fn menu_rows(c: &Completion, w: usize, limit: usize) -> Vec<Line<'static>> {
     if c.candidates.is_empty() {
-        let row = Line::from(Span::styled(
-            truncate_cols(&format!("  (no matches for /{})", c.prefix), w),
-            dim(),
-        ));
-        out.push(row);
-        return out;
+        return vec![Line::styled(
+            fit(&format!("  (no matches for /{})", c.prefix), w),
+            THEME.muted,
+        )];
     }
-    for (i, item) in c.candidates.iter().take(MENU_ROWS).enumerate() {
-        let is_sel = i == c.selected;
-        let style = if is_sel { head_style() } else { dim() };
-        // gutter for the highlight glyph; the label itself is what Tab inserts.
-        let mut spans: Vec<Span<'static>> = vec![
-            Span::styled(if is_sel { "▸ " } else { "  " }, style),
-            Span::styled(truncate_cols(&item.label, (w / 2).max(16)), style),
-        ];
-        // separator + description, in dim
-        spans.push(Span::styled(
-            format!(
-                " · {}",
-                truncate_cols(&item.description, w.saturating_sub(w / 2 + 4))
-            ),
-            dim(),
-        ));
-        out.push(Line::from(spans));
-    }
-    let extra = c.candidates.len().saturating_sub(MENU_ROWS);
-    if extra > 0 {
-        out.push(Line::from(Span::styled(
-            format!("  … +{extra} more"),
-            dim(),
-        )));
-    }
-    out
+    let start = (c.selected + 1).saturating_sub(limit);
+    c.candidates
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(limit)
+        .map(|(i, item)| {
+            let selected = i == c.selected;
+            let label = fit(
+                &item.label.replace(char::is_control, " "),
+                w.saturating_sub(INDENT),
+            );
+            let room = w.saturating_sub(INDENT + disp_width(&label) + INDENT);
+            let mut spans = vec![
+                Span::styled(if selected { SELECTED } else { "  " }, THEME.accent),
+                Span::styled(label, if selected { THEME.strong } else { THEME.text }),
+            ];
+            if !item.description.is_empty() && room > 0 {
+                spans.push(Span::styled(
+                    format!("  {}", fit(&item.description, room)),
+                    THEME.muted,
+                ));
+            }
+            Line::from(spans)
+        })
+        .collect()
 }
 
-/// The most menu rows we render before falling back to "+N more".
-/// Small on purpose: the menu is a hint, not the transcript.
-const MENU_ROWS: usize = 6;
-
-/// The prompt row: `❯ <label>`, continuation rows indented to match.
-fn prompt_line(label: &str, style: Style) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(PROMPT_HEAD, prompt_style()),
-        Span::styled(PROMPT_GUTTER, gutter_style()),
-        Span::styled(label.to_string(), style),
-    ])
+fn prompt(first: bool, w: usize) -> Span<'static> {
+    if w <= prompt_w() {
+        Span::raw("")
+    } else if first {
+        Span::styled(PROMPT, THEME.accent)
+    } else {
+        Span::raw(" ".repeat(prompt_w()))
+    }
 }
 
 /// The input block: one row per line of the draft (prompt gutter only
@@ -290,32 +300,20 @@ fn input_rows(app: &App, w: usize, cap: usize) -> (Vec<Line<'static>>, usize, us
         (lines.len() - cap).min(line_idx)
     };
 
-    let avail = w.saturating_sub(prompt_w());
+    let gutter_w = if w > prompt_w() { prompt_w() } else { 0 };
+    let avail = w - gutter_w;
     let mut rows = vec![];
     let mut caret_row = 0;
     let mut caret_col = prompt_w();
     for (j, l) in lines.iter().enumerate().skip(start).take(cap) {
-        let head = if j == 0 {
-            Span::styled(PROMPT_HEAD, prompt_style())
-        } else {
-            Span::raw(" ".repeat(prompt_w()))
-        };
-        let gutter = if j == 0 {
-            Span::styled(PROMPT_GUTTER, gutter_style())
-        } else {
-            Span::raw("")
-        };
+        let gutter = prompt(j == 0, w);
         if j == line_idx {
             let (shown, col) = line_window(l, off, avail);
             caret_row = j - start;
-            caret_col = prompt_w() + col;
-            rows.push(Line::from(vec![head, gutter, Span::raw(shown)]));
+            caret_col = gutter_w + col;
+            rows.push(Line::from(vec![gutter, Span::raw(shown)]));
         } else {
-            rows.push(Line::from(vec![
-                head,
-                gutter,
-                Span::raw(truncate_cols(l, avail)),
-            ]));
+            rows.push(Line::from(vec![gutter, Span::raw(truncate_cols(l, avail))]));
         }
     }
     (rows, caret_row, caret_col)
@@ -329,7 +327,7 @@ fn line_window(line: &str, off: usize, avail: usize) -> (String, usize) {
     let before = &line[..off.min(line.len())];
     if disp_width(before) <= avail.saturating_sub(1) {
         let col = disp_width(before);
-        return (truncate_cols(line, avail), col);
+        return (fit(line, avail), col);
     }
     let mut start = off;
     let mut width = 0;
@@ -362,45 +360,97 @@ pub fn flush_lines(app: &App, w: usize, from: usize) -> Vec<Line<'static>> {
 /// tail a resize redraw reprints. Only committed rows: the live block
 /// (streaming text, the thinking tail) is the pane's, and must not be
 /// doubled here.
-pub fn transcript_tail(app: &App, w: usize, n: usize) -> Vec<Line<'static>> {
-    let mut out = vec![];
-    for row in &app.rows {
-        row_lines(row, w, &mut out);
+#[cfg(test)]
+fn transcript_tail(app: &App, w: usize, n: usize) -> Vec<Line<'static>> {
+    tail_before(app, w, n, app.rows.len())
+}
+
+pub(super) fn tail_before(app: &App, w: usize, n: usize, end: usize) -> Vec<Line<'static>> {
+    let mut tail = Vec::new();
+    for row in app.rows[..end].iter().rev() {
+        if tail.len() == n {
+            break;
+        }
+        let mut lines = vec![];
+        row_lines(row, w, &mut lines);
+        tail.extend(lines.into_iter().rev().take(n - tail.len()));
     }
-    if out.len() > n {
-        out.split_off(out.len() - n)
-    } else {
-        out
-    }
+    tail.reverse();
+    tail
 }
 
 fn row_lines(row: &Row, w: usize, out: &mut Vec<Line<'static>>) {
     match row {
         Row::Task(t) => {
-            let avail = w.saturating_sub(prompt_w());
+            let avail = if w > prompt_w() + 1 {
+                w - prompt_w()
+            } else {
+                w
+            };
             for (j, l) in clean(t).split('\n').enumerate() {
                 for (k, chunk) in wrap_cols(l, avail).into_iter().enumerate() {
-                    let (head, gutter) = task_spans(j == 0 && k == 0);
-                    out.push(Line::from(vec![head, gutter, Span::raw(chunk)]))
+                    let gutter = prompt(j == 0 && k == 0, w.saturating_sub(1));
+                    out.push(Line::from(vec![gutter, Span::raw(chunk)]))
                 }
             }
         }
         Row::Sep => out.push(Line::default()),
         Row::File(kind, path, note) => {
+            let note = if w >= disp_width(note) + 12 {
+                note.as_str()
+            } else {
+                ""
+            };
             let cols = w.saturating_sub(disp_width(note) + 4);
             let path = tail(&path.replace(char::is_control, " "), cols);
             let gap = " ".repeat(cols.saturating_sub(disp_width(&path)));
-            out.push(Line::styled(
-                fit(&format!("{kind}  {path}{gap} {note}"), w),
-                head_style(),
-            ))
+            let mark = if kind == "!" {
+                THEME.warning
+            } else if kind == "↺" {
+                THEME.muted
+            } else {
+                THEME.strong
+            };
+            out.push(Line::from(vec![
+                Span::styled(format!("{kind}  "), mark),
+                Span::raw(path),
+                Span::styled(format!("{gap} {note}"), THEME.muted),
+            ]))
         }
-        Row::Line(t) | Row::Summary(t) | Row::Note(_, t) => {
-            let style = match row {
-                Row::Note(crate::ui::Sev::Err, _) => note_style(ERR_BG, true),
-                Row::Note(_, _) => note_style(WARN_BG, false),
-                Row::Summary(_) => dim(),
-                _ => Style::default(),
+        Row::Note(sev, t) => {
+            let (label, style) = match sev {
+                crate::ui::Sev::Err => ("Error  ", THEME.error),
+                crate::ui::Sev::Warn => ("Warning  ", THEME.warning),
+            };
+            let mut first = true;
+            let prefix = if w > label.len() + 1 {
+                label.len()
+            } else {
+                out.extend(
+                    wrap_cols(label.trim(), w)
+                        .into_iter()
+                        .map(|s| Line::styled(s, style)),
+                );
+                0
+            };
+            for line in clean(t).split('\n') {
+                for text in wrap_cols(line, w - prefix) {
+                    let head = if first && prefix > 0 {
+                        label.to_owned()
+                    } else {
+                        " ".repeat(prefix)
+                    };
+                    out.push(Line::from(vec![Span::styled(head, style), Span::raw(text)]));
+                    first = false;
+                }
+            }
+        }
+        Row::Markdown(t) => markdown::render(&text(t), w, &THEME, out),
+        Row::Line(t) | Row::Summary(t) => {
+            let style = if matches!(row, Row::Summary(_)) {
+                THEME.muted
+            } else {
+                THEME.text
             };
             for l in clean(t).split('\n') {
                 out.extend(
@@ -412,18 +462,7 @@ fn row_lines(row: &Row, w: usize, out: &mut Vec<Line<'static>>) {
         }
     }
 }
-/// The task row's two lead spans: the prompt on the first physical row,
-/// blank alignment everywhere a continuation lands under it.
-fn task_spans(first: bool) -> (Span<'static>, Span<'static>) {
-    if first {
-        (
-            Span::styled(PROMPT_HEAD, prompt_style()),
-            Span::styled(PROMPT_GUTTER, gutter_style()),
-        )
-    } else {
-        (Span::raw(" ".repeat(prompt_w())), Span::raw(""))
-    }
-}
+
 /// The status bar row: [`bar_text`]'s ledger, dim, truncated to one
 /// physical row. Empty string when there is nothing to say.
 fn status_row(app: &App, w: usize) -> Line<'static> {
@@ -431,62 +470,15 @@ fn status_row(app: &App, w: usize) -> Line<'static> {
     if bar.is_empty() {
         Line::from("")
     } else {
-        Line::from(Span::styled(bar, dim()))
+        Line::from(Span::styled(bar, THEME.muted))
     }
-}
-
-// ---- styles: one gate for color, so NO_COLOR covers the TUI like the log --
-
-fn prompt_style() -> Style {
-    if color_on() {
-        Style::default()
-            .fg(Color::LightBlue)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().add_modifier(Modifier::BOLD)
-    }
-}
-
-fn gutter_style() -> Style {
-    if color_on() {
-        Style::default().fg(Color::DarkGray)
-    } else {
-        Style::default()
-    }
-}
-
-fn dim() -> Style {
-    Style::default().add_modifier(Modifier::DIM)
-}
-fn head_style() -> Style {
-    if color_on() {
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().add_modifier(Modifier::BOLD)
-    }
-}
-
-fn note_style(bg: (u8, u8, u8), err: bool) -> Style {
-    if !color_on() {
-        return if err {
-            Style::default().add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-    }
-    let mut s = Style::default().bg(Color::Rgb(bg.0, bg.1, bg.2));
-    if err {
-        s = s.fg(Color::White).add_modifier(Modifier::BOLD);
-    }
-    s
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::input::{dismiss_completion, set_completion};
     use super::super::model::{App, CompletionItem, CompletionKind};
-    use super::super::update::{dismiss_completion, set_completion, update, Action, Ev};
+    use super::super::update::{update, Action, Ev};
     use super::*;
     use crate::ui::Msg;
     use crate::ui::Usage;
@@ -943,11 +935,6 @@ mod tests {
     }
     #[test]
     fn notes_render_without_background_when_color_is_off() {
-        // the negative half of the color gate: NO_COLOR strips backgrounds
-        // (the positive half — color-on implies a background — is implicit
-        //  in `note_style`'s return value and depends on the harness's tty)
-        let _env = crate::test_util::env_lock();
-        std::env::set_var("NO_COLOR", "1");
         let mut a = App::new();
         update(
             &mut a,
@@ -964,7 +951,6 @@ mod tests {
             row.spans.iter().all(|sp| sp.style.bg.is_none()),
             "NO_COLOR strips backgrounds"
         );
-        std::env::remove_var("NO_COLOR");
     }
     #[test]
     fn actions_still_flow_through() {
@@ -992,10 +978,8 @@ mod tests {
         );
     }
 
-    /// A menu with more candidates than it has rows says how many it
-    /// hid.
     #[test]
-    fn a_long_menu_says_how_many_more_it_hides() {
+    fn a_long_menu_keeps_the_selection_visible() {
         let mut a = App::new();
         type_str(&mut a, "/");
         let cands: Vec<CompletionItem> = (0..8)
@@ -1008,7 +992,13 @@ mod tests {
             .collect();
         set_completion(&mut a, CompletionKind::Command, "", cands);
         let texts = texts_of(&pane(&a, 80, 24).lines);
-        assert!(texts.iter().any(|t| t == "  … +2 more"), "{texts:?}");
+        assert_eq!(texts.len(), MENU_ROWS + 4);
+        a.completion.as_mut().unwrap().selected = 7;
+        for h in 5..=12 {
+            let p = pane(&a, 80, h);
+            assert!(p.lines.len() <= h as usize);
+            assert!(texts_of(&p.lines).iter().any(|l| l.starts_with("▸ /c7")));
+        }
     }
 
     /// A line wider than the row scrolls under the caret: the front is
@@ -1057,18 +1047,14 @@ mod tests {
             .iter()
             .find(|l| l.spans.iter().any(|s| s.content.contains("api 429")))
             .expect("the error rendered");
-        assert!(
-            err.spans
-                .iter()
-                .all(|s| s.style.add_modifier.contains(Modifier::BOLD)),
-            "the error is loud"
-        );
-        assert!(
-            warn.spans
-                .iter()
-                .all(|s| !s.style.add_modifier.contains(Modifier::BOLD)),
-            "the warning is not"
-        );
+        for (row, label, style) in [
+            (err, "Error", THEME.error),
+            (warn, "Warning", THEME.warning),
+        ] {
+            assert_eq!(row.spans[0].content.trim(), label);
+            assert_eq!(row.spans[0].style, style);
+            assert_eq!(row.spans.last().unwrap().style, THEME.text);
+        }
     }
 
     /// A multi-line task echoes as one row per line, the continuation
@@ -1090,58 +1076,30 @@ mod tests {
         );
     }
 
-    /// With a terminal on stderr the styles carry their colors: the
-    /// prompt is blue and bold, the gutter grey, activity text yellow, and
-    /// a note its background.
-    #[cfg(unix)]
     #[test]
-    fn the_styles_carry_color_when_stderr_is_a_terminal() {
-        use crate::ui::tests::with_a_tty_stderr;
-        let _env = crate::test_util::env_lock();
-        with_a_tty_stderr(|| {
-            assert!(color_on(), "stderr is a terminal now");
-            assert_eq!(
-                prompt_style().fg,
-                Some(Color::LightBlue),
-                "the prompt is blue"
-            );
-            assert!(
-                prompt_style().add_modifier.contains(Modifier::BOLD),
-                "and bold"
-            );
-            assert_eq!(
-                gutter_style().fg,
-                Some(Color::DarkGray),
-                "the gutter is grey"
-            );
-            assert_eq!(
-                head_style().fg,
-                Some(Color::Yellow),
-                "activity text is yellow"
-            );
-            assert!(
-                head_style().add_modifier.contains(Modifier::BOLD),
-                "and bold"
-            );
-            // a warning gets the honey background, an error the red one
-            let warn = note_style(WARN_BG, false);
-            assert_eq!(
-                warn.bg,
-                Some(Color::Rgb(WARN_BG.0, WARN_BG.1, WARN_BG.2)),
-                "the warning's background"
-            );
-            assert!(
-                !warn.add_modifier.contains(Modifier::BOLD),
-                "a warning is not an error"
-            );
-            let err = note_style(ERR_BG, true);
-            assert_eq!(
-                err.bg,
-                Some(Color::Rgb(ERR_BG.0, ERR_BG.1, ERR_BG.2)),
-                "the error's background"
-            );
-            assert_eq!(err.fg, Some(Color::White), "and its text is white");
-            assert!(err.add_modifier.contains(Modifier::BOLD), "and it is bold");
-        });
+    fn tiny_windows_reserve_the_last_row_and_never_place_a_cursor_outside() {
+        let mut a = App::new();
+        informed(&mut a);
+        type_str(&mut a, "精卫");
+        for _ in 0..12 {
+            update(&mut a, key(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        }
+        for working in [false, true] {
+            if working {
+                update(&mut a, Ev::Msg(Msg::TaskBegin));
+            }
+            for h in 1..=13 {
+                for w in [1, 2, 3, 4, 8, 20, 80] {
+                    let p = pane(&a, w, h);
+                    assert!((1..=h as usize).contains(&p.lines.len()));
+                    if h > 1 {
+                        assert_eq!(p.lines.last(), Some(&status_row(&a, w as usize)))
+                    }
+                    if let Some(c) = p.cursor {
+                        assert!(c.row < h && c.col < w)
+                    }
+                }
+            }
+        }
     }
 }
