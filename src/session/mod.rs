@@ -12,6 +12,9 @@ use crate::{
     trace::{now, redact},
     Entry,
 };
+
+const VERSION: u32 = 3;
+
 pub fn directory(home: &Path, root: &Path) -> PathBuf {
     home.join("sessions")
         .join(digest(root.as_os_str().as_encoded_bytes()))
@@ -27,8 +30,10 @@ pub struct Session {
 
 fn header(line: &str) -> Result<Value> {
     let h: Value = serde_json::from_str(line)?;
-    if h["type"] != "session" || h["version"] != 2 {
-        return Err(Error::Msg("unsupported session format, expected v2".into()));
+    if h["type"] != "session" || h["version"] != VERSION {
+        return Err(Error::Msg(format!(
+            "unsupported session format, expected v{VERSION}"
+        )));
     }
     Ok(h)
 }
@@ -138,7 +143,7 @@ impl Session {
         };
         let mut h = parameters(p, &secrets);
         h["type"] = json!("session");
-        h["version"] = json!(2);
+        h["version"] = json!(VERSION);
         h["id"] = json!(s.id);
         h["workspace"] = json!(root);
         h["agent_version"] = json!(env!("CARGO_PKG_VERSION"));
@@ -259,30 +264,33 @@ mod tests {
         let open = || Session::resume(root, &id, root, keys(), &p, "v1");
         assert!(open().is_err());
         let mut sequence = crate::trace::Sequence::resume(None);
+        let start = Record::RunStart {
+            mode: "plain".into(),
+        };
+        s.write(&sequence.entry(&start, &keys())).unwrap();
         s.write(&sequence.entry(
-            &Record::RunStart {
+            &Record::UserMessage {
                 input: "test YOUR_API_KEY".into(),
-                mode: "plain".into(),
             },
             &keys(),
         ))
         .unwrap();
-        s.file.write_all(b"{\"seq\":3,").unwrap();
+        s.file.write_all(b"{\"seq\":4,").unwrap();
         drop(s);
         let (mut s, events, incomplete) = open().unwrap();
         assert!(incomplete);
-        assert_eq!(events.len(), 1);
-        assert!(matches!(&events[0].record,Record::RunStart{input,..} if input=="test [redacted]"));
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[1].record,Record::UserMessage{input} if input=="test [redacted]"));
+        s.write(&sequence.entry(&start, &keys())).unwrap();
         s.write(&sequence.entry(
-            &Record::RunStart {
+            &Record::UserMessage {
                 input: "recover".into(),
-                mode: "plain".into(),
             },
             &keys(),
         ))
         .unwrap();
         drop(s);
-        assert_eq!(open().unwrap().1.len(), 2);
+        assert_eq!(open().unwrap().1.len(), 4);
         assert!(Session::resume(root, "../file", root, keys(), &p, "v1").is_err());
     }
 }

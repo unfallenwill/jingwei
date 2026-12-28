@@ -4,7 +4,7 @@
 //! that a test can pin.
 
 use crate::ui::{Sev, Usage};
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
 /// The one heartbeat cadence; the task clock accumulates the *measured*
 /// deltas each tick carries (see [`crate::ui::tui::update::Ev::Tick`]). Keeping
@@ -20,7 +20,7 @@ pub enum Mode {
 
 #[derive(Clone, Debug)]
 pub enum Row {
-    Task(String),
+    UserMessage(String),
     Line(String),
     /// A model answer, rendered as Markdown: the shared record keeps the model's text,
     /// kept raw — the view parses it at render time so a resize re-wraps it
@@ -97,6 +97,8 @@ pub struct Task {
     pub phase: String,
     pub preview: String,
     pub comment: Option<usize>,
+    /// Redacted previews awaiting UserMessage records, including the first.
+    pub queued: VecDeque<String>,
 }
 
 #[derive(Clone, Debug)]

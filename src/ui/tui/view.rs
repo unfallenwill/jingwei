@@ -72,8 +72,7 @@ pub fn bar_text(app: &App, max_w: usize) -> String {
 #[derive(Debug, Clone)]
 pub struct Pane {
     pub lines: Vec<Line<'static>>,
-    /// The terminal cursor: row within the pane (0-based) and column, on
-    /// the input row the caret sits on; `None` while a task runs.
+    /// The terminal cursor on the input row, relative to the pane.
     pub cursor: Option<Cursor>,
 }
 
@@ -186,10 +185,25 @@ fn activity(app: &App, w: usize, h: usize) -> Vec<Line<'static>> {
     }
     lines.push(Line::from(activity));
     if room > 1 {
-        lines.push(Line::styled(
-            truncate_cols(&app.summary.stats(true), w),
-            THEME.muted,
-        ))
+        if let Some(first) = task.queued.front() {
+            let more = task.queued.len() - 1;
+            let suffix = if more > 0 {
+                format!(" (+{more})")
+            } else {
+                String::new()
+            };
+            let label = format!("⏳ queued · {}", first.replace(char::is_control, " "));
+            let preview = fit(&label, w.saturating_sub(suffix.len()));
+            lines.push(Line::styled(
+                fit(&format!("{preview}{suffix}"), w),
+                THEME.active,
+            ))
+        } else {
+            lines.push(Line::styled(
+                truncate_cols(&app.summary.stats(true), w),
+                THEME.muted,
+            ))
+        }
     }
     lines
 }
@@ -206,27 +220,13 @@ pub fn pane(app: &App, w: u16, h: u16) -> Pane {
     if h >= 4 {
         lines.push(rule(w));
     }
-    let cursor = match &app.status.task {
-        Some(task) => {
-            if h == 1 {
-                lines.push(Line::from(fit(&clean(&task.phase), w)));
-            } else {
-                lines.push(Line::from(prompt(true, w)));
-            }
-            None
-        }
-        None => {
-            // leave room for tail + two rules + the bar + the menu
-            let cap = h.saturating_sub(lines.len() + 2).max(1);
-            let (rows, caret_row, caret_col) = input_rows(app, w, cap);
-            let caret_row = lines.len() + caret_row;
-            lines.extend(rows);
-            Some(Cursor {
-                row: caret_row as u16,
-                col: caret_col.min(w - 1) as u16,
-            })
-        }
-    };
+    let cap = h.saturating_sub(lines.len() + 2).max(1);
+    let (rows, caret_row, caret_col) = input_rows(app, w, cap);
+    let cursor = Some(Cursor {
+        row: (lines.len() + caret_row) as u16,
+        col: caret_col.min(w - 1) as u16,
+    });
+    lines.extend(rows);
 
     if h >= 3 {
         lines.push(rule(w));
@@ -381,7 +381,7 @@ pub(super) fn tail_before(app: &App, w: usize, n: usize, end: usize) -> Vec<Line
 
 fn row_lines(row: &Row, w: usize, out: &mut Vec<Line<'static>>) {
     match row {
-        Row::Task(t) => {
+        Row::UserMessage(t) => {
             let avail = if w > prompt_w() + 1 {
                 w - prompt_w()
             } else {
@@ -732,7 +732,11 @@ mod tests {
 
         update(&mut a, Ev::Msg(Msg::TaskBegin));
         let p = pane(&a, 80, 24);
-        assert!(p.cursor.is_none());
+        assert_eq!(
+            p.cursor.map(|c| c.row as usize),
+            Some(texts_of(&p.lines).len() - 3),
+            "the input row stays editable while a task runs"
+        );
         assert!(!texts_of(&p.lines).iter().any(|t| t.contains("busy")));
     }
     #[test]
@@ -1062,7 +1066,7 @@ mod tests {
     #[test]
     fn a_continuation_line_lines_up_under_the_prompt() {
         let mut a = App::new();
-        a.rows.push(Row::Task("first\nsecond".into()));
+        a.rows.push(Row::UserMessage("first\nsecond".into()));
         let texts = texts_of(&flush_lines(&a, 40, 0));
         assert_eq!(texts.len(), 2, "one row per line of the task: {texts:?}");
         assert!(

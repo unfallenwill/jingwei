@@ -9,6 +9,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod user_messages;
+
 struct Fixture {
     home: TempDir,
     root: TempDir,
@@ -16,6 +18,13 @@ struct Fixture {
 }
 impl Fixture {
     fn new(replies: Vec<(u16, String)>, turns: u32) -> Self {
+        Self::on_request(replies, turns, |_| {})
+    }
+    fn on_request(
+        replies: Vec<(u16, String)>,
+        turns: u32,
+        mut received: impl FnMut(usize) + Send + 'static,
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -64,6 +73,7 @@ impl Fixture {
                 let mut bytes = vec![0; len];
                 input.read_exact(&mut bytes).unwrap();
                 requests.push(serde_json::from_slice(&bytes).unwrap());
+                received(requests.len());
                 let mime = if body.starts_with("data:") {
                     "text/event-stream"
                 } else {
@@ -155,7 +165,12 @@ fn four_tools_full_loop_and_resume() {
         rows.iter().filter(|r| r["type"] == "tool_result").count(),
         5
     );
-    assert_eq!(rows[1]["input"], "change code");
+    assert_eq!(rows[1]["type"], "run_start");
+    assert_eq!(rows[1]["mode"], "plain");
+    assert!(rows[1].get("input").is_none());
+    assert_eq!(rows[2]["type"], "user_message");
+    assert_eq!(rows[2]["input"], "change code");
+    assert_eq!(rows[2]["run_id"], rows[1]["run_id"]);
     assert_eq!(
         f.cmd().arg("--list").output().unwrap().stdout,
         format!("{}\n", rows[0]["id"].as_str().unwrap()).as_bytes()
@@ -248,10 +263,10 @@ fn retry_and_max_turns_are_observable() {
     assert!(out.stdout.is_empty());
     assert!(!f.root.path().join("forbidden").exists());
     let rows = f.rows();
-    assert_eq!(rows[3]["type"], "request_error");
-    assert_eq!(rows[4]["attempt"], 2);
-    assert_eq!(rows[6]["status"], "error");
-    assert_eq!(rows[7]["status"], "max_turns");
+    assert_eq!(rows[4]["type"], "request_error");
+    assert_eq!(rows[5]["attempt"], 2);
+    assert_eq!(rows[7]["status"], "error");
+    assert_eq!(rows[8]["status"], "max_turns");
     let sent = f.requests.join().unwrap();
     assert_eq!(sent[0]["output_config"]["effort"], "high");
     assert_eq!(sent[0], sent[1]);
@@ -404,7 +419,7 @@ fn mapped_effort_is_fixed_across_resume_and_legacy_logs_are_ignored() {
     );
     let rows = f.rows();
     let h = &rows[0];
-    assert_eq!(h["version"], 2);
+    assert_eq!(h["version"], 3);
     assert_eq!(h["provider"], "main");
     assert_eq!(h["model"], "model-b");
     assert_eq!(h["effort"], "max");
@@ -412,7 +427,7 @@ fn mapped_effort_is_fixed_across_resume_and_legacy_logs_are_ignored() {
     assert_eq!(h["max_turns"], 7);
     assert_eq!(h["context_size"], 10000);
     assert_eq!(h["max_tokens"], 1024);
-    assert_eq!(rows[1]["input"], "[redacted]");
+    assert_eq!(rows[2]["input"], "[redacted]");
     let id = h["id"].as_str().unwrap();
     let dir = fs::read_dir(f.home.path().join(".jingwei/sessions"))
         .unwrap()
@@ -421,13 +436,18 @@ fn mapped_effort_is_fixed_across_resume_and_legacy_logs_are_ignored() {
         .unwrap()
         .path();
     let old = dir.join("ffff.jsonl");
-    fs::write(&old, "{\"type\":\"session\",\"version\":1}\n").unwrap();
+    let mut old_header = h.clone();
+    old_header["version"] = json!(2);
+    old_header["id"] = json!("ffff");
+    let legacy = format!("{old_header}\n");
+    fs::write(&old, &legacy).unwrap();
     assert_eq!(
         f.cmd().arg("--list").output().unwrap().stdout,
         format!("{id}\n").as_bytes()
     );
     let invalid = f.cmd().args(["--resume", "ffff", "task"]).output().unwrap();
-    assert!(String::from_utf8_lossy(&invalid.stderr).contains("expected v2"));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("expected v3"));
+    assert_eq!(fs::read_to_string(&old).unwrap(), legacy);
     let conflict = f
         .cmd()
         .args(["--continue", "--effort", "low", "task"])
@@ -497,7 +517,21 @@ fn tui_keeps_status_at_bottom_and_submits_only_explicit_commands() {
         os::fd::{AsRawFd, FromRawFd},
         os::unix::process::CommandExt,
     };
-    let f = Fixture::new(vec![answer()], 2);
+    let (seen, started) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let f = Fixture::on_request(
+        vec![
+            reply(json!([{"type":"text","text":"initial answer"}])),
+            answer(),
+        ],
+        2,
+        move |request| {
+            if request == 1 {
+                seen.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(8)).unwrap();
+            }
+        },
+    );
     let mut size = libc::winsize {
         ws_row: 24,
         ws_col: 80,
@@ -583,10 +617,24 @@ fn tui_keeps_status_at_bottom_and_submits_only_explicit_commands() {
     until(b"", "jingwei");
     until(b"\x0f", "Trace");
     until(b"\x0f", "\x1b[28;3H");
-    until(b"check\r", "done");
+    until(b"check\r", "Waiting");
+    started.recv_timeout(Duration::from_secs(4)).unwrap();
+    until(
+        b"\x1b[200~say test-secret\x1b[201~\r",
+        "queued · say [redacted]",
+    );
+    release.send(()).unwrap();
+    until(b"", "done");
     until(b"\x04", "\x1b[?2004l");
     assert!(child.wait().unwrap().success());
-    assert_eq!(f.requests.join().unwrap().len(), 1);
+    let requests = f.requests.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["messages"][0]["content"], "check");
+    assert_eq!(
+        requests[1]["messages"][1]["content"][0]["text"],
+        "initial answer"
+    );
+    assert_eq!(requests[1]["messages"][2]["content"], "say test-secret");
     let mut flags = std::mem::MaybeUninit::uninit();
     unsafe {
         assert_eq!(libc::tcgetattr(slave.as_raw_fd(), flags.as_mut_ptr()), 0);

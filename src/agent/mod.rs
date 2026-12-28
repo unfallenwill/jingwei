@@ -1,4 +1,5 @@
 mod context;
+mod input;
 mod prompt;
 use crate::{
     anthropic,
@@ -8,6 +9,7 @@ use crate::{
 };
 use crate::{Record, Status};
 use context::Context;
+pub use input::{input_channel, InputReceiver, InputSender};
 use serde_json::Value;
 use std::{path::Path, sync::Arc, time::Instant};
 
@@ -54,23 +56,24 @@ impl Agent {
         Ok(self.context.recover())
     }
 
+    /// Run one task. Messages from `inbox` join the conversation before the
+    /// next model turn, after all tool calls from the previous turn resolve.
     pub async fn run(
         &mut self,
         input: &str,
         mode: &str,
+        inbox: Option<InputReceiver>,
         token: &CancelToken,
         show: &Show<'_>,
         write: &mut WriteRecord<'_>,
     ) -> Result<String> {
         let started = Instant::now();
-        let start = Record::RunStart {
-            input: input.into(),
-            mode: mode.into(),
-        };
+        let start = Record::RunStart { mode: mode.into() };
         write(&start)?;
         self.context.apply(&start)?;
+        self.user_message(input.into(), write)?;
         let mut steps = 0;
-        let result = self.run_steps(&mut steps, token, show, write).await;
+        let result = self.run_steps(&mut steps, inbox, token, show, write).await;
         let status = match &result {
             Ok(_) => Status::Completed,
             Err(Error::Interrupted) => Status::Cancelled,
@@ -86,9 +89,16 @@ impl Agent {
         result
     }
 
+    fn user_message(&mut self, input: String, write: &mut WriteRecord<'_>) -> Result<()> {
+        let event = Record::UserMessage { input };
+        write(&event)?;
+        self.context.apply(&event)
+    }
+
     async fn run_steps(
         &mut self,
         steps: &mut u32,
+        inbox: Option<InputReceiver>,
         token: &CancelToken,
         show: &Show<'_>,
         write: &mut WriteRecord<'_>,
@@ -98,6 +108,11 @@ impl Agent {
                 return Err(Error::Interrupted);
             }
             *steps = step;
+            if let Some(rx) = &inbox {
+                for input in rx.drain() {
+                    self.user_message(input, write)?;
+                }
+            }
             let response = self.request(step, token, show, write).await?;
             if response.stop_reason == "max_tokens" {
                 self.context.recover();
@@ -118,7 +133,10 @@ impl Agent {
                 if text.is_empty() {
                     return Err(Error::Msg("empty model answer".into()));
                 }
-                return Ok(text);
+                if inbox.as_ref().is_none_or(InputReceiver::close_if_empty) {
+                    return Ok(text);
+                }
+                continue;
             }
             for call in calls {
                 self.execute(step, call, token, show, write).await?;

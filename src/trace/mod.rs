@@ -39,7 +39,7 @@ impl Sequence {
         self.seq += 1;
         let mut record = record.clone();
         match &mut record {
-            Record::RunStart { input, .. } => keys.apply(input),
+            Record::UserMessage { input } => keys.apply(input),
             Record::RequestError { error, .. }
             | Record::RunEnd {
                 error: Some(error), ..
@@ -187,11 +187,12 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn earlier_v2_rows_and_reused_ids_pair_with_their_own_attempts() {
+    fn reused_ids_pair_with_their_own_attempts() {
         let mut trace = Trace::default();
         for run in 1..=2 {
             for mut row in [
-                json!({"type":"run_start","input":"task","mode":"plain"}),
+                json!({"type":"run_start","mode":"plain"}),
+                json!({"type":"user_message","input":"task"}),
                 json!({"type":"request","step":1,"attempt":1,"messages":1,"input_bytes":20}),
                 json!({"type":"request_error","step":1,"attempt":1,"duration_ms":8,"error":"429"}),
                 json!({"type":"request","step":1,"attempt":2,"messages":1,"input_bytes":20}),
@@ -205,13 +206,13 @@ mod tests {
                 trace.push(Arc::new(serde_json::from_value(row).unwrap()));
             }
         }
-        assert_eq!(trace.items.len(), 10);
-        for (n, item) in trace.items.chunks(5).enumerate() {
+        assert_eq!(trace.items.len(), 12);
+        for (n, item) in trace.items.chunks(6).enumerate() {
             assert_eq!(item[0].elapsed_ms, 0);
-            assert_eq!(item[1].end, Some(7 * n + 2));
-            assert_eq!(item[2].end, Some(7 * n + 4));
-            assert_eq!(item[3].end, Some(7 * n + 5));
-            assert_eq!(item[3].elapsed_ms, 47);
+            assert_eq!(item[2].end, Some(8 * n + 3));
+            assert_eq!(item[3].end, Some(8 * n + 5));
+            assert_eq!(item[4].end, Some(8 * n + 6));
+            assert_eq!(item[4].elapsed_ms, 57);
         }
     }
 }

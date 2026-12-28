@@ -27,7 +27,7 @@ pub async fn run(mut session: Conversation, text: &str) -> Result<()> {
             _ => (),
         }
     };
-    let task = session.run(text, "plain", &token, &display);
+    let task = session.run(text, "plain", None, &token, &display);
     tokio::pin!(task);
     let answer = tokio::select! {
         r=&mut task=>r?,

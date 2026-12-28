@@ -15,7 +15,7 @@ use std::time::Duration;
 /// What the run loop should do after an update.
 #[derive(PartialEq, Eq, Debug)]
 pub enum Action {
-    /// The user submitted this task text.
+    /// Start a task or add input to the current run.
     Submit(String),
     Cancel,
     /// Nothing — just redraw.
@@ -38,9 +38,7 @@ pub fn update(app: &mut App, ev: Ev) -> Action {
         Ev::Tick(dt) => tick(app, dt),
         Ev::Msg(m) => msg(app, m),
         Ev::Paste(p) => {
-            // pasted line breaks are content now; while a task runs the
-            // editor is locked
-            if !app.working() && app.mode == Mode::Conversation {
+            if app.mode == Mode::Conversation {
                 let p = p.replace("\r\n", "\n").replace('\r', "\n");
                 input_insert(app, &crate::ui::clean_line(&p));
             }
@@ -68,6 +66,7 @@ fn msg(app: &mut App, m: Msg) -> Action {
                 phase: "Waiting for model".into(),
                 preview: String::new(),
                 comment: None,
+                queued: Default::default(),
             });
             app.cancel_sent = false;
             dismiss_completion(app);
@@ -80,8 +79,16 @@ fn msg(app: &mut App, m: Msg) -> Action {
                     app.rows.push(Row::Note(crate::ui::Sev::Err, reason))
                 }
             }
-            if app.status.task.take().is_some_and(|t| !t.recorded_end) {
-                super::conversation::interrupted(app)
+            if let Some(t) = app.status.task.take() {
+                if !t.queued.is_empty() {
+                    app.rows.push(Row::Note(
+                        crate::ui::Sev::Warn,
+                        format!("Undelivered messages: {} · ↑ to recall", t.queued.len()),
+                    ))
+                }
+                if !t.recorded_end {
+                    super::conversation::interrupted(app)
+                }
             }
             app.cancel_sent = false;
         }
@@ -162,16 +169,6 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
             return Action::None;
         }
     }
-    // While working, the input row shows the locked task — no editing.
-    if app.working() {
-        return match k.code {
-            KeyCode::Char('o') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                browse(app);
-                Action::None
-            }
-            _ => Action::None,
-        };
-    }
     match k.code {
         // Shift-Enter (and Ctrl-Enter, where the terminal reports it)
         // break the line instead of submitting
@@ -184,6 +181,13 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
         }
         KeyCode::Enter => {
             let line = app.input.text.trim().to_string();
+            if app.working() && line.starts_with('/') {
+                app.rows.push(Row::Note(
+                    crate::ui::Sev::Warn,
+                    "Commands are unavailable while a task runs".into(),
+                ));
+                return Action::None;
+            }
             if line == "/" {
                 input_clear(app);
                 dismiss_completion(app);
@@ -193,9 +197,6 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
                 return Action::None;
             }
             app.input.history.push(line.clone());
-            app.input.hist_pos = app.input.history.len();
-            app.input.draft = None;
-            // the editor empties for the next task; Up recalls this one
             input_clear(app);
 
             // submitting a slash command closes the menu — its work is done
@@ -272,7 +273,7 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
             Action::None
         }
         KeyCode::Char('d') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-            if app.input.text.is_empty() {
+            if app.input.text.is_empty() && !app.working() {
                 app.quit = true;
             } else {
                 delete_grapheme_forward(app);
@@ -543,15 +544,15 @@ mod tests {
     }
 
     #[test]
-    fn paste_keeps_line_breaks_and_is_locked_while_working() {
+    fn paste_keeps_line_breaks_and_stays_editable_while_working() {
         let mut a = App::new();
         drive(&mut a, vec![Ev::Paste("one\ntwo".into())]);
         assert_eq!(a.input.text, "one\ntwo", "pasted breaks survive");
         drive(&mut a, vec![Ev::Msg(Msg::TaskBegin)]);
-        drive(&mut a, vec![Ev::Paste("x".into())]);
+        drive(&mut a, vec![Ev::Paste("three".into())]);
         assert_eq!(
-            a.input.text, "one\ntwo",
-            "the editor is locked while working"
+            a.input.text, "one\ntwothree",
+            "the editor stays editable while working"
         );
     }
 
@@ -611,13 +612,29 @@ mod tests {
     }
 
     #[test]
-    fn input_is_locked_while_working() {
+    fn input_while_working_submits_and_can_be_recalled() {
         let mut a = App::new();
         drive(&mut a, vec![Ev::Msg(Msg::TaskBegin)]);
-        type_str(&mut a, "xyz");
-        assert_eq!(a.input.text, "");
-        drive(&mut a, vec![key(KeyCode::Enter, KeyModifiers::NONE)]);
-        // Enter does not submit while a task runs
+        type_str(&mut a, "  look at y first  ");
+        assert_eq!(a.input.text, "  look at y first  ");
+        let acts = drive(&mut a, vec![key(KeyCode::Enter, KeyModifiers::NONE)]);
+        assert_eq!(acts, vec![Action::Submit("look at y first".into())]);
+        assert!(a.input.text.is_empty());
+        drive(&mut a, vec![key(KeyCode::Up, KeyModifiers::NONE)]);
+        assert_eq!(a.input.text, "look at y first");
+    }
+    #[test]
+    fn commands_are_refused_while_working() {
+        let mut a = App::new();
+        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin)]);
+        type_str(&mut a, "/model x");
+        let acts = drive(&mut a, vec![key(KeyCode::Enter, KeyModifiers::NONE)]);
+        assert_eq!(acts, vec![Action::None]);
+        assert_eq!(a.input.text, "/model x", "the draft is kept");
+        assert!(a
+            .rows
+            .iter()
+            .any(|r| format!("{r:?}").contains("Commands are unavailable")));
     }
 
     // ---- the slash-command menu ----
@@ -925,10 +942,7 @@ mod tests {
             fake_candidates(CompletionKind::Command, ""),
         );
         drive(&mut a, vec![Ev::Msg(Msg::TaskBegin)]);
-        assert!(
-            a.completion.is_none(),
-            "TaskBegin locks the editor and the menu"
-        );
+        assert!(a.completion.is_none(), "TaskBegin closes the menu");
     }
 
     // ---- the gaps the slice asked for ---------------------------------------

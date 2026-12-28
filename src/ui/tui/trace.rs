@@ -122,9 +122,8 @@ fn label(trace: &Trace, i: &Item) -> String {
         _ => " · …".into(),
     };
     match &trace.entries[i.start].record {
-        Record::RunStart { input, .. } => {
-            format!("Task {}   {}", trace.entries[i.start].run_id, short(input))
-        }
+        Record::RunStart { mode } => format!("Task {} · {mode}", trace.entries[i.start].run_id),
+        Record::UserMessage { input } => format!("User  {}", short(input)),
         Record::Request { step, attempt, .. } => {
             format!("Request   #{step} · attempt {attempt}{suffix}")
         }
@@ -162,7 +161,7 @@ fn details(t: &Trace, i: &Item) -> String {
     );
     let end = i.end.map(|e| &t.entries[e].record);
     match &start.record {
-        Record::RunStart { input, .. } => s.push_str(input),
+        Record::UserMessage { input } => s.push_str(input),
         Record::Request {
             messages,
             input_bytes,

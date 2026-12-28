@@ -31,9 +31,9 @@ impl AppConfig {
         move |text, budget| keys.apply_to_tail(text, budget.max(4096))
     }
 
-    pub fn redact_history(&self, history: &mut [String]) {
+    pub fn redact_inputs(&self, inputs: &mut [String]) {
         let keys = self.settings.redactor();
-        for line in history {
+        for line in inputs {
             keys.apply(line)
         }
     }
@@ -161,6 +161,7 @@ impl Conversation {
         &mut self,
         task: &str,
         mode: &str,
+        inbox: Option<jingwei::InputReceiver>,
         token: &CancelToken,
         show: &(dyn Fn(Event) + Send + Sync),
     ) -> Result<String> {
@@ -173,13 +174,17 @@ impl Conversation {
             show(Event::Progress(p))
         };
         self.agent
-            .run(task, mode, token, &display, &mut |record| {
+            .run(task, mode, inbox, token, &display, &mut |record| {
                 let entry = self.sequence.entry(record, &self.secrets);
                 let result = match session {
                     Some(s) => s.write(&entry),
                     None => Ok(()),
                 };
-                show(Event::Record(Arc::new(entry)));
+                // A failed input write stops the run before the message enters
+                // context. Other facts (especially edits) still need reporting.
+                if result.is_ok() || !matches!(record, jingwei::Record::UserMessage { .. }) {
+                    show(Event::Record(Arc::new(entry)));
+                }
                 result
             })
             .await

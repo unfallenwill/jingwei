@@ -31,6 +31,7 @@ impl Drop for CompletionSignal {
 struct RunHandle {
     scope: jingwei::CancelToken,
     job: tokio::task::JoinHandle<()>,
+    input: jingwei::InputSender,
 }
 
 impl RunHandle {
@@ -138,7 +139,7 @@ pub async fn run(cfg: Arc<AppConfig>, mut conversation: Conversation) -> crate::
         a.reap(&sink).await;
     }
     if save {
-        cfg.redact_history(&mut app.input.history);
+        cfg.redact_inputs(&mut app.input.history);
         if let Err(e) = save_history(&app.input.history) {
             eprintln!("warning: history not saved: {e}")
         }
@@ -166,21 +167,16 @@ fn handle(
     sink: &ChannelSink,
     app: &mut App,
 ) {
-    let Action::Submit(line) = action else {
-        if matches!(action, Action::Cancel) {
+    let line = match action {
+        Action::Submit(line) => line,
+        Action::Cancel => {
             if let Some(a) = run {
                 a.scope.cancel()
             }
+            return;
         }
-        return;
+        Action::None => return,
     };
-    if run.is_some() {
-        sink.show(Msg::Note {
-            sev: Sev::Warn,
-            text: "Task in progress".into(),
-        });
-        return;
-    }
     const HELP: &str = concat!(
         "/model [provider/model] · /effort [level|default] · ",
         "changes start a new session · Ctrl+O Trace · /help · /quit"
@@ -244,24 +240,49 @@ fn handle(
         }
         return;
     }
+    let mut preview = line.clone();
+    cfg.redact_inputs(std::slice::from_mut(&mut preview));
+    if let Some(active) = run {
+        if active.scope.is_cancelled() || active.input.send(line).is_err() {
+            app.rows.push(model::Row::Note(
+                Sev::Warn,
+                "Message not delivered · task ending · ↑ to recall".into(),
+            ));
+            return;
+        }
+    } else {
+        step(app, Ev::Msg(Msg::TaskBegin));
+        *run = Some(start_run(line, session, sink));
+    }
+    // Update before the event loop can process a UserMessage or TaskEnd.
+    app.status.task.as_mut().unwrap().queued.push_back(preview);
+}
+
+fn start_run(
+    line: String,
+    session: &Arc<AsyncMutex<Conversation>>,
+    sink: &ChannelSink,
+) -> RunHandle {
     let scope = jingwei::CancelToken::new();
     let cancel = scope.clone();
+    let (input, inbox) = jingwei::input_channel();
     let sink = sink.clone();
     let session = session.clone();
-    step(app, Ev::Msg(Msg::TaskBegin));
     let mut finished = CompletionSignal(sink.clone(), None);
     let job = tokio::spawn(async move {
         let result = session
             .lock()
             .await
-            .run(&line, "tui", &cancel, &|m| sink.show(Msg::Event(m)))
+            .run(&line, "tui", Some(inbox), &cancel, &|m| {
+                sink.show(Msg::Event(m))
+            })
             .await;
         // RunEnd already carries model errors. Report a separate failure only
         // when the application could not finish recording this run.
         finished.1 = result.err().map(|e| e.to_string());
         drop(finished);
     });
-    *run = Some(RunHandle { scope, job });
+    RunHandle { scope, job, input }
 }
 
 // Esc, navigation and key releases must not re-open a dismissed menu.
@@ -380,6 +401,49 @@ fn key_channel() -> tokio::sync::mpsc::UnboundedReceiver<crossterm::event::Event
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn enter_before_a_buffered_task_end_warns_and_keeps_history() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let root = tempfile::tempdir().unwrap();
+        let cfg = AppConfig {
+            settings: serde_json::from_str(include_str!("../../../settings.example.json")).unwrap(),
+            root: root.path().into(),
+            directory: None,
+        };
+        let model = cfg
+            .settings
+            .resolve(&cfg.settings.default_model, None)
+            .unwrap();
+        let session = Arc::new(AsyncMutex::new(cfg.open(&model, None).unwrap()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = ChannelSink::new(tx);
+        let mut app = App::new();
+        step(&mut app, Ev::Msg(Msg::TaskBegin));
+        let (input, inbox) = jingwei::input_channel();
+        let mut run = Some(RunHandle {
+            scope: jingwei::CancelToken::new(),
+            job: tokio::spawn(async {}),
+            input,
+        });
+        drop(inbox);
+        sink.show(Msg::TaskEnd(None));
+
+        // Both channels are ready and select! picks the keyboard first.
+        edit(&mut app, Ev::Paste("too late".into()), &cfg);
+        let action = edit(&mut app, Ev::Key(KeyEvent::from(KeyCode::Enter)), &cfg);
+        handle(action, &cfg, &session, &mut run, &sink, &mut app);
+        run.unwrap().reap(&sink).await;
+        step(&mut app, Ev::Msg(rx.try_recv().unwrap()));
+        assert!(app
+            .rows
+            .iter()
+            .any(|r| matches!(r, model::Row::Note(Sev::Warn, t) if t.contains("not delivered"))));
+        edit(&mut app, Ev::Key(KeyEvent::from(KeyCode::Up)), &cfg);
+        assert_eq!(app.input.text, "too late");
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn effort_completion_and_switch_use_current_model() {
         let tmp = tempfile::tempdir().unwrap();
@@ -442,7 +506,11 @@ mod tests {
         let scope = jingwei::CancelToken::new();
         crate::test_util::block_on(async move {
             let handle = tokio::spawn(async { panic!("intentional") });
-            let a = RunHandle { scope, job: handle };
+            let a = RunHandle {
+                scope,
+                job: handle,
+                input: jingwei::input_channel().0,
+            };
             a.reap(&sink).await;
         });
         let got = rx.try_recv().expect("a note must be emitted on panic");
@@ -456,7 +524,11 @@ mod tests {
         let scope = jingwei::CancelToken::new();
         crate::test_util::block_on(async move {
             let handle = tokio::spawn(async { /* fine */ });
-            let a = RunHandle { scope, job: handle };
+            let a = RunHandle {
+                scope,
+                job: handle,
+                input: jingwei::input_channel().0,
+            };
             a.reap(&sink).await;
         });
         assert!(rx.try_recv().is_err(), "no note on a clean join");
@@ -475,6 +547,7 @@ mod tests {
             let run = RunHandle {
                 scope: jingwei::CancelToken::new(),
                 job,
+                input: jingwei::input_channel().0,
             };
             tokio::task::yield_now().await;
             assert!(matches!(rx.try_recv(), Ok(Msg::TaskEnd(None))));

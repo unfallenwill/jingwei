@@ -203,13 +203,17 @@ fn record(app: &mut App, e: Arc<Entry>, restoring: bool) {
     app.trace.push(e.clone());
     let s = &mut app.summary;
     match &e.record {
-        Record::RunStart { input, .. } => {
-            *s = Summary::default();
-            app.rows.push(Row::Task(if restoring {
+        Record::RunStart { .. } => *s = Summary::default(),
+        Record::UserMessage { input } => {
+            if let Some(t) = &mut app.status.task {
+                t.queued.pop_front();
+                t.comment = None;
+            }
+            app.rows.push(Row::UserMessage(if restoring {
                 crate::ui::truncate_cols(input.lines().next().unwrap_or(""), 80)
             } else {
                 input.clone()
-            }));
+            }))
         }
         Record::Request { attempt, .. } => {
             s.retries = *attempt;
@@ -311,7 +315,9 @@ fn record(app: &mut App, e: Arc<Entry>, restoring: bool) {
             ..
         } => {
             s.rows(&mut app.rows);
-            if !restoring && *status == Status::Completed {
+            // A last-turn answer can be complete even if the budget runs out
+            // before the pending follow-up. Keep that answer above the warning.
+            if !restoring && matches!(status, Status::Completed | Status::MaxTurns) {
                 if let Some(i) = s.last_answer {
                     app.rows.push(Row::Markdown(app.trace.entries[i].clone()));
                 }
@@ -383,11 +389,11 @@ mod tests {
     fn begin() -> App {
         let mut a = App::new();
         update(&mut a, Ev::Msg(Msg::TaskBegin));
+        step(&mut a, Record::RunStart { mode: "tui".into() });
         step(
             &mut a,
-            Record::RunStart {
+            Record::UserMessage {
                 input: "review".into(),
-                mode: "tui".into(),
             },
         );
         a
@@ -738,18 +744,92 @@ mod tests {
     }
 
     #[test]
-    fn input_unlocks_only_after_worker_exit_and_old_answer_survives_switch() {
+    fn input_stays_live_while_working_and_balances_the_switch() {
         let mut app = begin();
         response(&mut app, 1, json!([{"type":"text","text":"**kept**"}]));
         finish(&mut app, Status::Completed);
-        assert!(app.working());
-        update(&mut app, Ev::Paste("ignored".into()));
-        assert!(app.input.text.is_empty());
+        assert!(app.working(), "the worker has not exited yet");
+        update(&mut app, Ev::Paste("draft".into()));
+        assert_eq!(app.input.text, "draft", "the editor stays live");
         update(&mut app, Ev::Msg(Msg::TaskEnd(None)));
         assert!(!app.working());
         assert!(!rows(&app).contains("Interrupted"));
         restore(&mut app, json!({}), vec![]);
         assert!(app.trace.entries.is_empty());
         assert!(rows(&app).contains("kept"));
+    }
+
+    #[test]
+    fn user_messages_acknowledge_one_preview_each_and_only_final_answer_flushes() {
+        let mut app = begin();
+        let queue = &mut app.status.task.as_mut().unwrap().queued;
+        queue.extend(["look at y".to_string(), "look at y".to_string()]);
+        assert!(pane(&app).contains("⏳ queued · look at y (+1)"));
+        response(
+            &mut app,
+            1,
+            json!([{"type":"text","text":"earlier answer"}]),
+        );
+        let input = Record::UserMessage {
+            input: "look at y".into(),
+        };
+        step(&mut app, input.clone());
+        assert_eq!(app.status.task.as_ref().unwrap().queued.len(), 1);
+        step(&mut app, input);
+        assert!(app.status.task.as_ref().unwrap().queued.is_empty());
+        assert_eq!(rows(&app).matches("❯ look at y").count(), 2);
+        assert!(!pane(&app).contains("⏳ queued"));
+        assert!(!pane(&app).contains("earlier answer"));
+        response(&mut app, 2, json!([{"type":"text","text":"final answer"}]));
+        finish(&mut app, Status::Completed);
+        update(&mut app, Ev::Msg(Msg::TaskEnd(None)));
+        assert!(!rows(&app).contains("earlier answer"));
+        assert!(rows(&app).contains("final answer"));
+        let timeline = trace::render(&mut app, 80, 24)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(timeline.contains("earlier answer"));
+        assert!(timeline.contains("User  review"));
+        assert_eq!(timeline.matches("User  look at y").count(), 2);
+    }
+
+    #[test]
+    fn unprocessed_messages_warn_without_overwriting_the_draft() {
+        let mut app = begin();
+        app.status
+            .task
+            .as_mut()
+            .unwrap()
+            .queued
+            .push_back("too late".into());
+        update(&mut app, Ev::Paste("draft".into()));
+        finish(&mut app, Status::Cancelled);
+        update(&mut app, Ev::Msg(Msg::TaskEnd(None)));
+        assert!(rows(&app).contains("Undelivered messages: 1"));
+        assert_eq!(app.input.text, "draft");
+    }
+
+    #[test]
+    fn turn_limit_keeps_the_last_complete_answer_alongside_the_warning() {
+        let mut app = begin();
+        app.status
+            .task
+            .as_mut()
+            .unwrap()
+            .queued
+            .push_back("follow-up".into());
+        response(
+            &mut app,
+            1,
+            json!([{"type":"text","text":"initial answer"}]),
+        );
+        finish(&mut app, Status::MaxTurns);
+        update(&mut app, Ev::Msg(Msg::TaskEnd(None)));
+        let text = rows(&app);
+        assert!(text.contains("initial answer"));
+        assert!(text.contains("Undelivered messages: 1"));
+        assert!(!text.contains("❯ follow-up"));
     }
 }

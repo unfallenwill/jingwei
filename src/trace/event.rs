@@ -14,8 +14,10 @@ pub enum Status {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Record {
     RunStart {
-        input: String,
         mode: String,
+    },
+    UserMessage {
+        input: String,
     },
     Trim {
         first: usize,

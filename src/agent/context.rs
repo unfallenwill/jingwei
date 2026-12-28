@@ -5,6 +5,9 @@ use serde_json::{json, Value};
 #[derive(Default)]
 pub(super) struct Context {
     pub(super) messages: Vec<Value>,
+    // Indices in messages. A run can contain any number of user messages.
+    run_starts: Vec<usize>,
+    tool_pairs: Vec<usize>, // completed pairs in the current run
     pending: Vec<String>,
     results: Vec<Value>,
 }
@@ -17,10 +20,36 @@ impl Context {
                     .checked_add(*count)
                     .filter(|n| *n <= self.messages.len())
                     .ok_or_else(invalid)?;
+                let mut next = *first;
+                for range in self.removable() {
+                    if range.start != next || range.end > end {
+                        break;
+                    }
+                    next = range.end;
+                }
+                if !self.pending.is_empty() || *count == 0 || next != end {
+                    return Err(invalid());
+                }
                 self.messages.drain(*first..end);
+                for indices in [&mut self.run_starts, &mut self.tool_pairs] {
+                    indices.retain(|i| !(*first..end).contains(i));
+                    for i in indices.iter_mut().filter(|i| **i >= end) {
+                        *i -= count;
+                    }
+                }
             }
-            Record::RunStart { input, .. } => {
+            Record::RunStart { .. } => {
                 self.recover();
+                self.tool_pairs.clear();
+                let start = self.messages.len();
+                if self.run_starts.last() != Some(&start) {
+                    self.run_starts.push(start);
+                }
+            }
+            Record::UserMessage { input } => {
+                if self.run_starts.is_empty() || !self.pending.is_empty() {
+                    return Err(invalid());
+                }
                 self.messages.push(json!({"role":"user","content":input}));
             }
             Record::Response { content, .. } if !content.is_empty() => {
@@ -59,6 +88,7 @@ impl Context {
         self.results
             .push(json!({"type":"tool_result","tool_use_id":id,"content":output,"is_error":error}));
         if self.results.len() == self.pending.len() {
+            self.tool_pairs.push(self.messages.len() - 1);
             self.messages
                 .push(json!({"role":"user","content":std::mem::take(&mut self.results)}));
             self.pending.clear();
@@ -76,53 +106,49 @@ impl Context {
         !missing.is_empty()
     }
 
-    // Drop whole older tasks first, then complete call/result pairs within
-    // the latest task. Keep the current user request and newest result.
+    // Whole older runs first, then complete tool batches except the newest.
+    // A user message or a text answer between batches must survive the trim.
+    fn removable(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.run_starts
+            .windows(2)
+            .map(|w| w[0]..w[1])
+            .chain(self.tool_pairs.windows(2).map(|w| w[0]..w[0] + 2))
+    }
+
     pub fn trim(&self, budget: usize) -> Option<Record> {
+        let mut ranges = self.removable().peekable();
+        let first = ranges.peek()?.start;
         let sizes = self
             .messages
             .iter()
             .map(|m| serde_json::to_vec(m).unwrap().len() + 1)
             .collect::<Vec<_>>();
         let mut size = sizes.iter().sum::<usize>();
-        if size <= budget {
-            return None;
-        }
-        let latest = self
-            .messages
-            .iter()
-            .rposition(|m| m["content"].is_string())
-            .unwrap_or(0);
-        if latest > 0 {
-            let mut count = 0;
-            for (i, _) in self.messages.iter().enumerate().take(latest) {
-                size -= sizes[i];
-                if self.messages[i + 1]["content"].is_string() {
-                    count = i + 1;
-                    if size <= budget {
-                        break;
-                    }
-                }
+        let mut end = first;
+        for range in ranges {
+            if size <= budget || range.start != end {
+                break;
             }
-            return Some(Record::Trim { first: 0, count });
+            end = range.end;
+            size -= sizes[range].iter().sum::<usize>();
         }
-        let mut count = 0;
-        while size > budget && count + 4 < self.messages.len() {
-            size -= sizes[count + 1] + sizes[count + 2];
-            count += 2;
-        }
-        (count > 0).then_some(Record::Trim { first: 1, count })
+        (end > first).then_some(Record::Trim {
+            first,
+            count: end - first,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn start(s: &str) -> Record {
+    fn start() -> Record {
         Record::RunStart {
-            input: s.into(),
             mode: "plain".into(),
         }
+    }
+    fn user(s: &str) -> Record {
+        Record::UserMessage { input: s.into() }
     }
     fn response(id: &str) -> Record {
         Record::Response {
@@ -134,26 +160,30 @@ mod tests {
             stop_reason: "tool_use".into(),
         }
     }
-    #[test]
-    fn replay_preserves_pairing_through_trim_and_interruption() {
-        let mut c = Context::default();
-        c.apply(&start("prior")).unwrap();
-        c.apply(&start("current")).unwrap();
-        c.apply(&response("a")).unwrap();
-        assert!(c.recover());
-        assert_eq!(c.messages[3]["content"][0]["is_error"], true);
-        c.apply(&response("b")).unwrap();
-        c.apply(&Record::ToolResult {
+    fn result(id: &str) -> Record {
+        Record::ToolResult {
             step: 1,
-            id: "b".into(),
+            id: id.into(),
             status: "ok".into(),
             duration_ms: 2,
             output: "done".into(),
             change: None,
             error_kind: None,
             read_path: None,
-        })
-        .unwrap();
+        }
+    }
+    #[test]
+    fn replay_preserves_pairing_through_trim_and_interruption() {
+        let mut c = Context::default();
+        c.apply(&start()).unwrap();
+        c.apply(&user("prior")).unwrap();
+        c.apply(&start()).unwrap();
+        c.apply(&user("current")).unwrap();
+        c.apply(&response("a")).unwrap();
+        assert!(c.recover());
+        assert_eq!(c.messages[3]["content"][0]["is_error"], true);
+        c.apply(&response("b")).unwrap();
+        c.apply(&result("b")).unwrap();
         while let Some(r) = c.trim(1) {
             c.apply(&r).unwrap()
         }
@@ -167,5 +197,64 @@ mod tests {
                 count: 4
             })
             .is_err());
+    }
+    #[test]
+    fn user_messages_cannot_split_a_tool_batch() {
+        let mut c = Context::default();
+        c.apply(&start()).unwrap();
+        c.apply(&user("task")).unwrap();
+        c.apply(&response("a")).unwrap();
+        assert!(c.apply(&user("earlier")).is_err());
+        c.apply(&result("a")).unwrap();
+        c.apply(&user("look at b first")).unwrap();
+        assert_eq!(c.messages.len(), 4);
+        assert_eq!(c.messages[0]["content"], "task");
+        assert_eq!(c.messages[1]["content"][0]["type"], "tool_use");
+        assert_eq!(c.messages[2]["content"][0]["type"], "tool_result");
+        assert_eq!(c.messages[3]["role"], "user");
+        assert_eq!(c.messages[3]["content"], "look at b first");
+    }
+
+    #[test]
+    fn trim_keeps_all_current_inputs_and_latest_results_through_replay() {
+        let mut c = Context::default();
+        let mut log = vec![
+            start(),
+            user("prior"),
+            user("prior detail"),
+            start(),
+            user("task"),
+        ];
+        for id in ["a", "b", "c"] {
+            log.push(response(id));
+            log.push(result(id));
+            log.push(user(id));
+        }
+        for event in &log {
+            c.apply(event).unwrap();
+        }
+        assert!(c.apply(&Record::Trim { first: 0, count: 1 }).is_err());
+        while let Some(trim) = c.trim(1) {
+            c.apply(&trim).unwrap();
+            log.push(trim);
+        }
+        assert_eq!(c.messages.len(), 6);
+        assert_eq!(c.messages[0]["content"], "task");
+        assert_eq!(c.messages[1]["content"], "a");
+        assert_eq!(c.messages[2]["content"], "b");
+        assert_eq!(c.messages[3]["content"][0]["id"], "c");
+        assert_eq!(c.messages[4]["content"][0]["tool_use_id"], "c");
+        assert_eq!(c.messages[5]["content"], "c");
+
+        let mut restored = Context::default();
+        for event in &log {
+            restored.apply(event).unwrap();
+        }
+        assert_eq!(restored.messages, c.messages);
+        restored.apply(&start()).unwrap();
+        restored.apply(&user("next")).unwrap();
+        let trim = restored.trim(1).unwrap();
+        restored.apply(&trim).unwrap();
+        assert_eq!(restored.messages, [json!({"role":"user","content":"next"})]);
     }
 }

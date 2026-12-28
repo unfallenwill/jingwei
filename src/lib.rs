@@ -7,7 +7,7 @@ mod settings;
 mod tools;
 pub mod trace;
 
-pub use agent::Agent;
+pub use agent::{input_channel, Agent, InputReceiver, InputSender};
 pub use cancel::CancelToken;
 pub use settings::{Effort, ModelConfig, Redactor, Settings};
 pub use trace::{Entry, Progress, Record, Status, Usage};
