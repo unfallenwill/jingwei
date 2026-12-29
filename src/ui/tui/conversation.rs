@@ -1,6 +1,7 @@
-//! Project confirmed records into stable conversation rows. Each public
-//! progress message owns its tool group. Only the last answer closes the run.
-use super::model::{App, Call, CallResult, Group, Report, Row};
+//! One disclosure per user message. Follow-ups share the run's first group.
+//! Only the last complete answer closes the run.
+use super::model::{App, Call, CallResult, Group, Phase, Report, Row};
+use super::theme::tr;
 use crate::{app::Event, ui::Sev};
 use jingwei::{Entry, Progress, Record, Status, Usage};
 use serde_json::Value;
@@ -26,9 +27,23 @@ pub struct Summary {
 }
 
 fn count(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
+    format!("{n} {}", tr(if n == 1 { one } else { many }, "次修改"))
 }
 impl Summary {
+    fn group_row(&mut self, rows: &mut Vec<Row>) -> usize {
+        if let Some(index) = self.group {
+            return index;
+        }
+        let index = rows.len();
+        rows.push(Row::Group(Group {
+            task: *self.first_group.get_or_insert(index),
+            calls: vec![],
+            live_from: None,
+            intermediate: None,
+        }));
+        self.group = Some(index);
+        index
+    }
     fn change(&mut self, c: &Value) {
         let (Some(path), Some(after)) = (c["path"].as_str(), c["after"].as_str()) else {
             return;
@@ -54,9 +69,9 @@ impl Summary {
     fn files(&self, rows: &mut Vec<Row>, full: bool) {
         for f in &self.files {
             let (kind, note) = if !f.continuous {
-                ("!", " · external change")
+                ("!", tr(" · external change", " · 外部修改"))
             } else if f.first.as_ref() == Some(&f.last) {
-                ("↺", " · restored")
+                ("↺", tr(" · restored", " · 已恢复原内容"))
             } else if f.first.is_none() {
                 ("A", "")
             } else {
@@ -96,14 +111,18 @@ pub fn restore(app: &mut App, header: Value, history: Vec<Entry>) {
     app.status = Default::default();
     app.trace = Default::default();
     app.trace.header = header;
-    app.navigation = Default::default();
     app.summary = Default::default();
     let Some(last) = history.last().map(|e| e.run_id) else {
         return;
     };
     let noun = if last == 1 { "task" } else { "tasks" };
-    app.rows
-        .push(Row::Summary(format!("Resumed · {last} previous {noun}")));
+    app.rows.push(Row::Summary(
+        tr(
+            &format!("Resumed · {last} previous {noun}"),
+            &format!("已恢复会话 · {last} 个历史任务"),
+        )
+        .into(),
+    ));
     let mut open = None;
     for e in history {
         if open.is_some_and(|id| id != e.run_id) {
@@ -122,7 +141,11 @@ pub fn interrupted(app: &mut App) {
     app.summary.files(&mut app.rows, true);
     app.rows.push(Row::Note(
         Sev::Warn,
-        "Interrupted · incomplete execution log".into(),
+        tr(
+            "Interrupted · incomplete execution log",
+            "任务中断 · 执行记录不完整",
+        )
+        .into(),
     ));
     app.rows.push(Row::Report(Report {
         status: Status::Cancelled,
@@ -140,6 +163,8 @@ fn close_calls(app: &mut App) {
         let Row::Group(group) = entry else {
             continue;
         };
+        group.live_from = None;
+        app.messages.invalidate(row);
         for call in &mut group.calls {
             if matches!(call.result, CallResult::Pending) {
                 call.result = CallResult::Missing;
@@ -149,12 +174,22 @@ fn close_calls(app: &mut App) {
                 let path = call.request()["input"]["path"].as_str().unwrap_or("?");
                 warnings.push(Row::Note(
                     Sev::Warn,
-                    format!("! {path} · Edit result unknown"),
+                    format!("! {path} · {}", tr("Edit result unknown", "写入结果未确认")),
                 ));
             }
         }
     }
     app.rows.extend(warnings);
+}
+
+fn finish_live(app: &mut App) {
+    if let Some(row) = app.summary.group {
+        if let Row::Group(g) = &mut app.rows[row] {
+            if g.live_from.take().is_some() {
+                app.messages.invalidate(row);
+            }
+        }
+    }
 }
 
 pub fn receive(app: &mut App, event: Event) {
@@ -173,35 +208,30 @@ pub fn receive(app: &mut App, event: Event) {
             record(app, e)
         }
         Event::Progress(p) => {
+            if matches!(p, Progress::Text(_))
+                && app
+                    .status
+                    .task
+                    .as_ref()
+                    .is_some_and(|t| t.preview.is_empty())
+            {
+                finish_live(app);
+            }
             let Some(task) = app.status.task.as_mut() else {
                 return;
             };
             match p {
-                Progress::Thinking => task.phase = "Thinking".into(),
+                Progress::Thinking => task.phase = Phase::Thinking,
                 Progress::Text(t) => {
                     app.messages.notify();
-                    task.phase = "Responding".into();
+                    task.phase = Phase::Responding;
                     task.preview.push_str(&t);
                 }
                 Progress::ToolStarted(id) => {
-                    if let Some(call) = app.trace.call(&id) {
-                        let action = match call["name"].as_str() {
-                            Some("Read") => "Reading",
-                            Some("Edit") => "Editing",
-                            Some("Glob") => "Finding",
-                            Some("Grep") => "Searching",
-                            _ => "Running",
-                        };
-                        let input = &call["input"];
-                        let target = input["pattern"]
-                            .as_str()
-                            .or_else(|| input["path"].as_str())
-                            .unwrap_or("?");
-                        task.phase = format!("{action} {target}");
-                    }
+                    task.phase = Phase::Tool(id);
                 }
                 Progress::Retrying { attempt, limit } => {
-                    task.phase = format!("Retrying request {attempt}/{limit}")
+                    task.phase = Phase::Retrying { attempt, limit }
                 }
             }
         }
@@ -209,6 +239,12 @@ pub fn receive(app: &mut App, event: Event) {
 }
 
 fn record(app: &mut App, e: Arc<Entry>) {
+    if matches!(
+        e.record,
+        Record::UserMessage { .. } | Record::Response { .. }
+    ) {
+        finish_live(app);
+    }
     let index = app.trace.entries.len();
     app.trace.push(e.clone());
     if matches!(e.record, Record::RunEnd { .. }) {
@@ -222,6 +258,13 @@ fn record(app: &mut App, e: Arc<Entry>) {
                 t.queued.pop_front();
                 t.preview.clear();
             }
+            if let Some(answer) = s.last_answer.take() {
+                let index = s.group_row(&mut app.rows);
+                if let Row::Group(g) = &mut app.rows[index] {
+                    g.intermediate = Some(app.trace.entries[answer].clone());
+                    app.messages.invalidate(index);
+                }
+            }
             s.group = None;
             app.rows.push(Row::UserMessage(input.clone()));
         }
@@ -229,15 +272,16 @@ fn record(app: &mut App, e: Arc<Entry>) {
             s.retries = *attempt;
             s.last_answer = None;
             if let Some(t) = &mut app.status.task {
-                t.phase = "Waiting for model".into();
+                t.phase = Phase::Waiting;
                 t.preview.clear()
             }
         }
         Record::Trim { .. } => {
-            s.group = None;
             if !s.trimmed {
-                app.rows
-                    .push(Row::Note(Sev::Warn, "Earlier context trimmed".into()))
+                app.rows.push(Row::Note(
+                    Sev::Warn,
+                    tr("Earlier context trimmed", "早期上下文已裁剪").into(),
+                ))
             }
             s.trimmed = true;
         }
@@ -280,22 +324,12 @@ fn record(app: &mut App, e: Arc<Entry>) {
             if let Some(task) = &mut app.status.task {
                 task.preview.clear();
             }
-            let intent = public_text(content).any(|text| !text.trim().is_empty());
-            if !intent {
-                if let Some(row) = s.group {
-                    if let Row::Group(group) = &mut app.rows[row] {
-                        group.calls.extend(calls);
-                        app.messages.invalidate(row);
-                        return;
-                    }
-                }
+            let index = s.group_row(&mut app.rows);
+            if let Row::Group(g) = &mut app.rows[index] {
+                g.live_from = Some(g.calls.len());
+                g.calls.extend(calls);
+                app.messages.invalidate(index);
             }
-            s.first_group.get_or_insert(app.rows.len());
-            s.group = Some(app.rows.len());
-            app.rows.push(Row::Group(Group {
-                intent: intent.then_some(e),
-                calls,
-            }));
         }
         Record::ToolResult {
             id,
@@ -331,7 +365,11 @@ fn record(app: &mut App, e: Arc<Entry>) {
             } else if error_kind.as_deref() == Some("boundary") {
                 app.rows.push(Row::Note(
                     Sev::Warn,
-                    format!("Blocked · {} · {output}", jingwei::trace::tool_label(call)),
+                    format!(
+                        "{} · {} · {output}",
+                        tr("Blocked", "已拒绝"),
+                        jingwei::trace::tool_label(call)
+                    ),
                 ));
             } else if status == "error" && error_kind.as_deref() != Some("unknown") {
                 let target = call["input"]["path"]
@@ -340,7 +378,7 @@ fn record(app: &mut App, e: Arc<Entry>) {
                     .unwrap_or("?");
                 app.rows.push(Row::Note(
                     Sev::Err,
-                    format!("{name} failed · {target} · {output}"),
+                    format!("{name} {} · {target} · {output}", tr("failed", "失败")),
                 ));
             }
         }
@@ -359,7 +397,10 @@ fn record(app: &mut App, e: Arc<Entry>) {
                 }
             }
             if matches!(status, Status::Failed | Status::MaxTurns) {
-                let mut reason = error.as_deref().unwrap_or("Execution failed").to_owned();
+                let mut reason = error
+                    .as_deref()
+                    .unwrap_or(tr("Execution failed", "执行失败"))
+                    .to_owned();
                 if s.retries > 1
                     && matches!(
                         app.trace
@@ -380,7 +421,7 @@ fn record(app: &mut App, e: Arc<Entry>) {
             if let Some(task) = &mut app.status.task {
                 task.recorded_end = true;
                 task.preview.clear();
-                task.phase = "Finishing".into();
+                task.phase = Phase::Finishing;
             }
         }
     }
@@ -389,8 +430,6 @@ fn record(app: &mut App, e: Arc<Entry>) {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        model::Mode,
-        trace,
         update::{update, Action, Ev},
         view,
     };
@@ -552,7 +591,6 @@ mod tests {
         let mut a = begin();
         update(&mut a, Ev::Paste("unfinished draft".into()));
         lookup(&mut a, "source line");
-        click(&mut a, "▸ Read");
         click(&mut a, "▸ ✓ Read");
         let y = position(&mut a, "Output  source line");
         receive(
@@ -566,7 +604,7 @@ mod tests {
         assert_eq!(position(&mut a, "Output  source line"), y);
         assert!(pane(&a).contains("New messages"));
         navigate(&mut a, &[KeyCode::End]);
-        assert!(pane(&a).contains("• final answer\n\n  Worked for 4s"));
+        assert!(pane(&a).contains("• final answer\n\n◇ Worked for 4s"));
         assert!(pane(&a).contains("Output  source line"));
         assert_eq!(a.input.text, "unfinished draft");
         let before = position(&mut a, "Worked for");
@@ -609,13 +647,10 @@ mod tests {
             restore(&mut restored, json!({}), into_history(a));
             for width in [40, 80, 120, 200] {
                 let lines = view::flush_lines(&restored, width, 0);
-                assert_eq!(lines.last().unwrap().to_string(), "  Worked for 19s");
+                assert_eq!(lines.last().unwrap().to_string(), "◇ Worked for 19s");
             }
             let before = pane(&restored);
-            assert_eq!(
-                before.contains("Checking the source.\n  ▸ Read 精卫.md"),
-                with_tools
-            );
+            assert_eq!(before.contains("▸ Read 精卫.md"), with_tools);
             assert!(!before.contains("source line"));
             click(&mut restored, "Worked for");
             assert_eq!(pane(&restored), before);
@@ -694,10 +729,104 @@ mod tests {
         finish(&mut a, Status::Completed);
         let done = view::frame(&mut a, 70, 24);
         assert_eq!(done.lines[y..y + 3], live.lines[y..y + 3]);
-        assert_eq!(done.lines[y + 4].to_string(), "  Worked for 4s");
+        assert_eq!(done.lines[y + 4].to_string(), "◇ Worked for 4s");
         assert_eq!(done.lines[y + 5], ratatui::text::Line::default());
         assert_eq!(pane(&a).matches("• 结果").count(), 1);
     }
+    #[test]
+    fn captions_are_public_single_line_and_replay_with_their_calls() {
+        let mut app = begin();
+        response(
+            &mut app,
+            1,
+            json!([
+                {"type":"tool_use","id":"a","name":"Read","input":{"path":"a.rs","description":"检查边界\n\x1b[0m"}},
+                {"type":"tool_use","id":"b","name":"Read","input":{"path":"a.rs"}}
+            ]),
+        );
+        let live = rows(&app);
+        assert!(live.contains("检查边界  [0m"));
+        assert!(!live.contains('\x1b'));
+        for id in ["a", "b"] {
+            result(&mut app, 1, id, "contents", None);
+        }
+        finish(&mut app, Status::Completed);
+        let mut replay = App::new();
+        restore(&mut replay, json!({}), into_history(app));
+        assert!(!rows(&replay).contains("检查边界"));
+        assert_eq!(rows(&replay).matches("a.rs").count(), 1);
+        update(&mut replay, Ev::Paste("draft".into()));
+        for _ in 0..3 {
+            navigate(&mut replay, &[KeyCode::Char('o')]);
+            assert!(rows(&replay).contains("检查边界"));
+            assert!(
+                rows(&replay).contains("└  Read a.rs") && rows(&replay).contains("✓ Read a.rs")
+            );
+            navigate(&mut replay, &[KeyCode::Char('o')]);
+            assert!(!rows(&replay).contains("检查边界"));
+            assert_eq!(replay.input.text, "draft");
+        }
+    }
+
+    #[test]
+    fn editing_while_reading_history_does_not_follow_the_stream() {
+        let mut app = begin();
+        for i in 0..80 {
+            app.rows.push(Row::Line(format!("line {i}")));
+        }
+        let first = |a: &mut App| view::frame(a, 80, 24).lines[0].to_string();
+        first(&mut app);
+        key(&mut app, KeyCode::PageUp);
+        let anchor = first(&mut app);
+        key(&mut app, KeyCode::Char('初'));
+        update(&mut app, Ev::Paste("稿".into()));
+        for _ in 0..100 {
+            receive(&mut app, Event::Progress(Progress::Text("answer\n".into())));
+            assert_eq!(first(&mut app), anchor);
+        }
+        assert_eq!(app.input.text, "初稿");
+        assert!(pane(&app).contains("New messages"));
+        key(&mut app, KeyCode::End);
+        assert_ne!(first(&mut app), anchor);
+        assert!(pane(&app).contains("answer"));
+    }
+
+    #[test]
+    fn ctrl_o_in_a_long_old_answer_selects_that_task_and_restores_the_anchor() {
+        let mut a = begin();
+        lookup(&mut a, "first result");
+        let long = (0..90)
+            .map(|n| format!("paragraph {n}\n"))
+            .collect::<String>();
+        response(&mut a, 2, json!([{"type":"text","text":long}]));
+        finish(&mut a, Status::Completed);
+        update(&mut a, Ev::Msg(Msg::TaskEnd(None)));
+        update(&mut a, Ev::Msg(Msg::TaskBegin));
+        step(&mut a, Record::RunStart { mode: "tui".into() });
+        step(
+            &mut a,
+            Record::UserMessage {
+                input: "later task".into(),
+            },
+        );
+        response(
+            &mut a,
+            1,
+            json!([{"type":"text","text":"different task"},{"type":"tool_use","id":"x","name":"Read","input":{"path":"other"}}]),
+        );
+        result(&mut a, 1, "x", "second result", None);
+        finish(&mut a, Status::Completed);
+        update(&mut a, Ev::Msg(Msg::TaskEnd(None)));
+        navigate(&mut a, &[KeyCode::PageUp, KeyCode::PageUp]);
+        let before = pane(&a);
+        assert!(before.contains("paragraph") && !before.contains("Read"));
+        navigate(&mut a, &[KeyCode::Char('o')]);
+        assert!(pane(&a).contains("Checking the source."));
+        assert!(!rows(&a).contains("different task"));
+        navigate(&mut a, &[KeyCode::Char('o')]);
+        assert_eq!(pane(&a), before);
+    }
+
     #[test]
     fn hundred_reads_and_fifty_searches_leave_one_summary() {
         let mut a = begin();
@@ -706,16 +835,16 @@ mod tests {
         for i in 0..150 {
             result(&mut a, 1, &i.to_string(), "source", None);
         }
-        assert!(rows(&a).contains("▸ Read ×100 file0 · Searched ×50 file1"));
-        assert_eq!(pane(&a).matches("Read").count(), 1);
+        assert!(!rows(&a).contains("▸ Read 99 files"));
+        assert_eq!(rows(&a).matches("✓ Read").count(), 100);
         response(&mut a, 2, json!([{"type":"text","text":"finished"}]));
         finish(&mut a, Status::Completed);
         let out = rows(&a);
         assert!(!out.contains("source"));
-        assert!(out.contains("▸ Read ×100 file0 · Searched ×50 file1"));
-        assert!(out.ends_with("• finished\n\n  Worked for 4s"));
+        assert!(out.contains("▸ Read 99 files, Searched 50 times"));
+        assert!(out.ends_with("• finished\n\n◇ Worked for 4s"));
         assert_eq!(out.lines().filter(|s| !s.trim().is_empty()).count(), 4);
-        click(&mut a, "▸ Read ×100");
+        click(&mut a, "▸ Read 99");
         assert_eq!(rows(&a).matches("✓").count(), 150);
         assert!(!rows(&a).contains("source"));
         assert_eq!(a.status.total.input, 20);
@@ -729,7 +858,7 @@ mod tests {
         );
     }
     #[test]
-    fn confirmed_notes_and_tool_summaries_stay_in_place_after_completion() {
+    fn only_current_process_is_visible_until_explicitly_expanded() {
         let mut a = begin();
         receive(&mut a, Event::Progress(Progress::Thinking));
         update(&mut a, Ev::Tick(Duration::from_secs(60)));
@@ -756,7 +885,7 @@ mod tests {
             assert!(!pane(&a).contains("hidden"));
             result(&mut a, n, "same", "source", None);
         }
-        assert!(pane(&a).contains("comment 19!\n  ▸ Read main.rs\n\n• comment 20!"));
+        assert!(!pane(&a).contains("comment 19!"));
         receive(
             &mut a,
             Event::Progress(Progress::Text("zero\none\ntwo\nthree\nfour\nfive".into())),
@@ -767,11 +896,13 @@ mod tests {
         assert!(!rows(&a).contains("five"));
         response(&mut a, 21, json!([{"type":"text","text":"final answer"}]));
         finish(&mut a, Status::Completed);
-        assert!(pane(&a).contains("comment 20!"));
+        assert!(!pane(&a).contains("comment 20!"));
+        assert_eq!(rows(&a).matches("▸ Read main.rs").count(), 1);
+        key(&mut a, KeyCode::Char('o'));
         let out = rows(&a);
         assert_eq!(out.matches("final answer").count(), 1);
         assert_eq!(out.matches("comment").count(), 20);
-        assert_eq!(out.matches("▸ Read main.rs").count(), 20);
+        assert_eq!(out.matches("✓ Read main.rs").count(), 20);
         let last = out.find("comment 20!").unwrap();
         assert!(out.find("comment 1!").unwrap() < last);
         assert!(last < out.find("final answer").unwrap());
@@ -826,10 +957,11 @@ mod tests {
             },
         );
         finish(&mut a, Status::Failed);
+        key(&mut a, KeyCode::Char('o'));
         let out = rows(&a);
         assert!(out.contains("The dates differ."));
         assert!(out.contains("Checking both editions."));
-        assert!(out.contains("▸ Read draft.md"));
+        assert!(out.contains("Read draft.md"));
         for skipped in [
             "discarded preview",
             "private",
@@ -839,51 +971,6 @@ mod tests {
         ] {
             assert!(!out.contains(skipped), "{out}");
         }
-    }
-    #[test]
-    fn trace_details_are_lazy_safe_and_do_not_move_with_new_records() {
-        let mut a = begin();
-        response(
-            &mut a,
-            1,
-            json!([{"type":"tool_use","id":"r","name":"Read","input":{"path":"file"}}]),
-        );
-        result(
-            &mut a,
-            1,
-            "r",
-            &format!("{}last\x1b[2J", "hello\n".repeat(8000)),
-            None,
-        );
-        a.input.text = "draft".into();
-        for _ in 0..100 {
-            key(&mut a, KeyCode::Char('o'));
-            assert_eq!(a.mode, Mode::Trace);
-            let lines = trace::render(&mut a, 60, 9);
-            assert!(lines.iter().any(|l| l.to_string().contains("Read file")));
-            assert!(!lines.iter().any(|l| l.to_string().contains("hello")));
-            key(&mut a, KeyCode::Char('o'));
-        }
-        assert!(rows(&a).contains("▸ Read file"));
-        assert!(!rows(&a).contains("hello"));
-        assert_eq!(a.input.text, "draft");
-        key(&mut a, KeyCode::Char('o'));
-        key(&mut a, KeyCode::Enter);
-        trace::render(&mut a, 60, 9);
-        key(&mut a, KeyCode::End);
-        response(&mut a, 2, json!([{"type":"text","text":"done"}]));
-        finish(&mut a, Status::Completed);
-        assert_eq!(a.mode, Mode::Trace);
-        let lines = trace::render(&mut a, 60, 9);
-        assert!(lines.iter().any(|l| l.to_string().contains("last")));
-        assert!(!lines.iter().any(|l| l.to_string().contains('\x1b')));
-        key(&mut a, KeyCode::Esc);
-        assert!(trace::render(&mut a, 60, 9)
-            .iter()
-            .any(|l| l.to_string().starts_with('▸') && l.to_string().contains("Read file")));
-        key(&mut a, KeyCode::Esc);
-        assert_eq!(a.mode, Mode::Conversation);
-        assert_eq!(rows(&a).matches("done").count(), 1);
     }
     #[test]
     fn a_confirmed_edit_shows_only_changed_lines_between_lookup_and_answer() {
@@ -900,9 +987,7 @@ mod tests {
         result(&mut a, 1, "s", "source", None);
         result(&mut a, 1, "r", "source", None);
         let live = pane(&a);
-        assert!(
-            live.contains("Edit pending") && live.contains("Searched") && live.contains("Read")
-        );
+        assert!(live.contains("… Edit") && live.contains("✓ Grep") && live.contains("Read"));
         assert!(!live.contains("10000") && !rows(&a).contains("Edited"));
         result(
             &mut a,
@@ -911,11 +996,15 @@ mod tests {
             "ok",
             Some(json!({"path":"src/undo.ts","line":11,"before":"a","after":"b"})),
         );
-        assert!(pane(&a).contains("Edited src/undo.ts  +1 −1"));
+        assert!(pane(&a).contains("✓ Edit src/undo.ts"));
         response(&mut a, 2, json!([{"type":"text","text":"**Done**"}]));
         finish(&mut a, Status::Completed);
-        assert!(rows(&a).contains("• Done\n\n  Worked for"));
-        assert!(rows(&a).contains("src/undo.ts") && !rows(&a).contains("5000"));
+        assert!(rows(&a).contains("• Done\n\n◇ Worked for"));
+        assert!(
+            rows(&a).contains("Edited src/undo.ts")
+                && rows(&a).contains("+1 −1")
+                && !rows(&a).contains("5000")
+        );
         use KeyCode::*;
         navigate(&mut a, &[PageUp, Up, Enter]);
         let calls = rows(&a);
@@ -975,7 +1064,7 @@ mod tests {
         let out = rows(&a);
         assert!(out.contains("Edit failed") && out.contains("File changed since Read"));
         assert!(
-            out.contains("Created") && out.contains("new.md  +50 −0"),
+            out.contains("Created") && out.contains("new.md") && out.contains("+50 −0"),
             "{out}"
         );
         assert!(!out.contains("proposed") && !out.contains("private") && !out.contains("Edited"));
@@ -1056,12 +1145,11 @@ mod tests {
         );
         assert!(out.contains("work.rs · Edit result unknown"));
         assert!(!out.contains("pending"));
-        assert_eq!(out.matches("  review").count(), 2);
+        assert_eq!(out.matches("❯ review").count(), 2);
         assert!(out.contains("earlier answer"));
-        assert!(out.contains("past note"));
-        assert!(trace::render(&mut a, 80, 24)
-            .iter()
-            .any(|l| l.to_string().contains("earlier answer")));
+        assert!(!out.contains("past note"));
+        key(&mut a, KeyCode::Char('o'));
+        assert!(rows(&a).contains("past note"));
         assert_eq!(a.status.total.input, 20);
     }
 
@@ -1180,7 +1268,7 @@ mod tests {
         assert_eq!(app.status.task.as_ref().unwrap().queued.len(), 1);
         step(&mut app, input);
         assert!(app.status.task.as_ref().unwrap().queued.is_empty());
-        assert_eq!(rows(&app).matches("  look at y").count(), 2);
+        assert_eq!(rows(&app).matches("❯ look at y").count(), 2);
         assert!(!pane(&app).contains("⏳ queued"));
         assert!(!pane(&app).contains("earlier answer"));
         response(&mut app, 2, json!([{"type":"text","text":"final answer"}]));
@@ -1188,14 +1276,8 @@ mod tests {
         update(&mut app, Ev::Msg(Msg::TaskEnd(None)));
         assert!(!rows(&app).contains("earlier answer"));
         assert!(rows(&app).contains("final answer"));
-        let timeline = trace::render(&mut app, 80, 24)
-            .into_iter()
-            .map(|l| l.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(timeline.contains("earlier answer"));
-        assert!(timeline.contains("User  review"));
-        assert_eq!(timeline.matches("User  look at y").count(), 2);
+        key(&mut app, KeyCode::Char('o'));
+        assert!(rows(&app).contains("earlier answer"));
     }
 
     #[test]

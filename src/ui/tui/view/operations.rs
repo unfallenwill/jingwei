@@ -1,10 +1,6 @@
 //! One summary per intent. Call bodies are formatted only on demand.
-use super::{disp_width, fit, tail, THEME};
-use crate::ui::{
-    clean_line,
-    tui::model::{Call, Group},
-    wrap_cols,
-};
+use super::{disp_width, fit, tail, theme, tr};
+use crate::ui::{clean_line, tui::model::Call, wrap_cols};
 use jingwei::Record;
 use ratatui::{
     style::Style,
@@ -82,147 +78,155 @@ fn replacement(call: &Call) -> (&str, &str, usize) {
     (&old[..old.len() - suffix], &new[..new.len() - suffix], skip)
 }
 
-// Group by what actually happened. A queued edit and a successful edit
-// must never share a count, even if both target the same file.
-fn action(call: &Call) -> (&'static str, Style) {
-    let tool = name(call);
-    match call.status() {
-        "unknown" => ("Unconfirmed", THEME.warning),
-        "pending" => (
-            match tool {
-                "Read" => "Read pending",
-                "Grep" | "Glob" => "Search pending",
-                "Edit" => "Edit pending",
-                _ => "Pending",
-            },
-            THEME.muted,
-        ),
-        "skipped" => ("Skipped", THEME.muted),
-        "ok" => match tool {
-            "Read" => ("Read", THEME.tool(tool)),
-            "Grep" | "Glob" => ("Searched", THEME.tool(tool)),
-            "Edit" => match confirmed_change(call) {
-                Some(c) => (
-                    if c["before"].is_null() {
-                        "Created"
-                    } else {
-                        "Edited"
-                    },
-                    THEME.tool(tool),
-                ),
-                _ => ("Unchanged", THEME.muted),
-            },
-            _ => ("Calls", THEME.muted),
-        },
-        _ => ("Failed", THEME.error),
+pub(super) fn description(call: &Call, w: usize) -> Option<Line<'static>> {
+    let s = call.request()["input"]["description"].as_str()?.trim();
+    if s.is_empty() {
+        return None;
     }
+    let clean = s
+        .chars()
+        .take(w)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    Some(Line::styled(
+        fit(&format!("  {clean}"), w),
+        theme().secondary,
+    ))
 }
 
-struct Action<'a> {
-    label: &'static str,
-    style: Style,
-    example: &'a Call,
-    count: usize,
-}
-
-pub(super) fn summary(group: &Group, open: bool, w: usize) -> Line<'static> {
+pub(super) fn summary(calls: &[Call], open: bool, w: usize) -> Line<'static> {
+    use std::collections::HashSet;
+    let (mut reads, mut edits, mut created) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let (mut searches, mut failed, mut pending, mut unknown, mut unchanged, mut skipped) =
+        (0, 0, 0, 0, 0, 0);
+    for call in calls {
+        let path = call.request()["input"]["path"].as_str().unwrap_or("?");
+        match call.status() {
+            "pending" => pending += 1,
+            "unknown" => unknown += 1,
+            "skipped" => skipped += 1,
+            "ok" => match name(call) {
+                "Read" => {
+                    reads.insert(path);
+                }
+                "Edit" => match confirmed_change(call) {
+                    Some(c) if c["before"].is_null() => {
+                        created.insert(path);
+                    }
+                    Some(_) if !created.contains(path) => {
+                        edits.insert(path);
+                    }
+                    Some(_) => (),
+                    None => unchanged += 1,
+                },
+                _ => searches += 1,
+            },
+            _ => failed += 1,
+        }
+    }
     let mut line = Line::default();
-    push(&mut line, &format!("  {}", arrow(open)), THEME.muted, w);
-    let mut actions: Vec<Action> = Vec::new();
-    for call in &group.calls {
-        let (label, style) = action(call);
-        if let Some(part) = actions.iter_mut().find(|p| p.label == label) {
-            part.count += 1;
+    push(&mut line, &format!("  {}", arrow(open)), theme().muted, w);
+    let mut first = true;
+    let mut part = |label: &str, n: usize, example: Option<&str>, style: Style| {
+        if n == 0 {
+            return;
+        }
+        if !first {
+            push(&mut line, tr(", ", "，"), theme().muted, w);
+        }
+        first = false;
+        push(&mut line, label, style, w);
+        let room = w.saturating_sub(line.width() + 1);
+        if let (1, Some(path)) = (n, example) {
+            let path = path.replace(char::is_control, " ");
+            push(
+                &mut line,
+                &format!(" {}", tail(&path, room.min(28))),
+                theme().secondary,
+                w,
+            );
         } else {
-            actions.push(Action {
-                label,
-                style,
-                example: call,
-                count: 1,
-            });
+            let unit = if example.is_some() {
+                tr(" files", " 个文件")
+            } else {
+                tr(if n == 1 { " time" } else { " times" }, " 次")
+            };
+            push(
+                &mut line,
+                &format!(" {n}"),
+                style.add_modifier(ratatui::style::Modifier::BOLD),
+                w,
+            );
+            push(&mut line, unit, style, w);
+        }
+    };
+    part(tr("Unconfirmed", "未确认"), unknown, None, theme().warning);
+    part(tr("Failed", "失败"), failed, None, theme().error);
+    for (label, paths) in [
+        (tr("Created", "新建了"), created),
+        (tr("Edited", "修改了"), edits),
+        (tr("Read", "读取了"), reads),
+    ] {
+        part(
+            label,
+            paths.len(),
+            paths.iter().next().copied(),
+            theme().muted,
+        );
+    }
+    for (label, n) in [
+        (tr("Searched", "搜索了"), searches),
+        (tr("Pending", "等待执行"), pending),
+        (tr("Skipped", "已跳过"), skipped),
+        (tr("Unchanged", "无变化"), unchanged),
+    ] {
+        part(label, n, None, theme().muted);
+    }
+    let mut changes = calls.iter().filter(|c| confirmed_change(c).is_some());
+    if let (Some(call), None) = (changes.next(), changes.next()) {
+        let (old, new, _) = replacement(call);
+        let delta = format!("  +{} −{}", new.lines().count(), old.lines().count());
+        if line.width() + disp_width(&delta) <= w {
+            push(&mut line, &delta, theme().muted, w);
         }
     }
-
-    // Reserve the verbs and counts first. Spend the remaining columns on
-    // targets, giving a confirmed edit priority on narrow screens.
-    let mut available = w.saturating_sub(line.width());
-    let mut targets = Vec::new();
-    for (i, part) in actions.iter().enumerate() {
-        let count = if part.count > 1 {
-            format!(" ×{}", part.count)
-        } else {
-            String::new()
-        };
-        available = available
-            .saturating_sub(usize::from(i > 0) * 3 + part.label.len() + disp_width(&count));
-        targets.push((count, target(part.example)));
-    }
-    let edit = actions
-        .iter()
-        .position(|p| confirmed_change(p.example).is_some());
-    let mut delta = None;
-    if let Some(i) = edit {
-        if actions[i].count == 1 && available >= 12 {
-            let (old, new, _) = replacement(actions[i].example);
-            let added = format!("  +{}", new.lines().count());
-            let removed = format!(" −{}", old.lines().count());
-            let cols = disp_width(&added) + disp_width(&removed);
-            if available >= cols + 6 {
-                available -= cols;
-                delta = Some((added, removed));
-            }
-        }
-    }
-    let all = targets
-        .iter()
-        .map(|(_, s)| 1 + disp_width(s))
-        .sum::<usize>()
-        <= available;
-    let main = edit.unwrap_or(0);
-    for (i, (part, (count, label))) in actions.iter().zip(targets).enumerate() {
-        if i > 0 {
-            push(&mut line, " · ", THEME.muted, w);
-        }
-        push(&mut line, part.label, part.style, w);
-        push(&mut line, &count, THEME.muted, w);
-        if available > 1 && (all || i == main) {
-            let text = tail(&label, available - 1);
-            push(&mut line, &format!(" {text}"), THEME.secondary, w);
-        }
-        if edit == Some(i) {
-            if let Some((added, removed)) = &delta {
-                push(&mut line, added, THEME.added, w);
-                push(&mut line, removed, THEME.removed, w);
-            }
-        }
+    if calls.is_empty() {
+        push(&mut line, tr("Earlier reply", "中间回复"), theme().muted, w);
     }
     line
 }
 
-pub(super) fn item(call: &Call, open: bool, last: bool, w: usize) -> Line<'static> {
+pub(super) fn item(call: &Call, open: bool, labeled: bool, w: usize) -> Line<'static> {
     let (mark, style) = match call.status() {
-        "unknown" => ("?", THEME.warning),
-        "ok" => ("✓", THEME.muted),
-        "pending" => ("…", THEME.active),
-        "skipped" => ("–", THEME.muted),
-        _ => ("×", THEME.error),
+        "unknown" => ("?", theme().warning),
+        "ok" => ("✓", theme().muted),
+        "pending" => ("…", theme().active),
+        "skipped" => ("–", theme().muted),
+        _ => ("×", theme().error),
     };
     let verb = name(call);
     let mut line = Line::default();
-    if w > 26 {
+    if labeled {
         push(
             &mut line,
-            if last { "    └ " } else { "    ├ " },
-            THEME.divider,
+            if open { "  ▾  " } else { "  └  " },
+            theme().secondary,
             w,
         );
+        if call.status() != "ok" {
+            push(&mut line, &format!("{mark} "), style, w);
+        }
+    } else {
+        if w > 26 {
+            push(&mut line, "      ", theme().divider, w);
+        }
+        push(&mut line, arrow(open), theme().muted, w);
+        push(&mut line, &format!("{mark} "), style, w);
     }
-    push(&mut line, arrow(open), THEME.muted, w);
-    push(&mut line, &format!("{mark} "), style, w);
     push(
         &mut line,
         &verb.replace(char::is_control, " "),
-        THEME.tool(verb),
+        theme().secondary,
         w,
     );
     let duration = match call.outcome() {
@@ -237,13 +241,13 @@ pub(super) fn item(call: &Call, open: bool, last: bool, w: usize) -> Line<'stati
         space
     };
     let label = tail(&target(call), available);
-    push(&mut line, &format!(" {label}"), THEME.secondary, w);
+    push(&mut line, &format!(" {label}"), theme().secondary, w);
     if time {
         let gap = w.saturating_sub(line.width() + duration.len());
         push(
             &mut line,
             &format!("{}{duration}", " ".repeat(gap)),
-            THEME.muted,
+            theme().muted,
             w,
         );
     }
@@ -291,7 +295,7 @@ pub(super) fn detail(call: &Call, w: usize, all: bool) -> (Vec<Line<'static>>, b
     let outcome = call.outcome();
     if let Some(change) = confirmed_change(call) {
         let (old, new, skip) = replacement(call);
-        for (mark, style, fragment) in [("−", THEME.removed, old), ("+", THEME.added, new)] {
+        for (mark, style, fragment) in [("−", theme().removed, old), ("+", theme().added, new)] {
             for (offset, line) in
                 fragment
                     .lines()
@@ -306,11 +310,15 @@ pub(super) fn detail(call: &Call, w: usize, all: bool) -> (Vec<Line<'static>>, b
             }
         }
     }
-    add("Input  ", &args.to_string(), THEME.secondary);
+    add(
+        tr("Input  ", "参数  "),
+        &args.to_string(),
+        theme().secondary,
+    );
     if let Some(Record::ToolResult { output, .. }) = outcome {
-        add("Output  ", output, THEME.text);
+        add(tr("Output  ", "结果  "), output, theme().text);
     } else {
-        add("", "No confirmed result", THEME.muted);
+        add("", tr("No confirmed result", "结果未确认"), theme().muted);
     }
     let more = rows.len() > DETAIL_ROWS;
     if !all {

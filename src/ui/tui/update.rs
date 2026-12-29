@@ -1,15 +1,16 @@
 //! TUI update: the event-to-state transition, pure. `update` takes the app
 //! and one event and returns whatever action the outside world must perform
 //! (submit a task, cancel the agent, nothing). Every rule below — editing,
-//! history recall, scroll clamping, follow-the-tail, Trace navigation — is
+//! history recall, scroll clamping, follow-the-tail, inline navigation — is
 //! unit-tested without a terminal.
 
 use super::input::*;
-use super::model::{App, Mode, Row, Task};
+use super::model::{App, Phase, Row, Task};
 #[cfg(test)]
 use super::model::{CompletionItem, CompletionKind};
+use super::theme::tr;
 use crate::ui::Msg;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 use std::time::Duration;
 
 /// What the run loop should do after an update.
@@ -36,31 +37,23 @@ pub enum Ev {
 }
 
 pub fn update(app: &mut App, ev: Ev) -> Action {
+    if !matches!(ev, Ev::Tick(_)) {
+        app.messages.dismiss_notice();
+    }
     match ev {
         Ev::Tick(dt) => tick(app, dt),
         Ev::Msg(m) => msg(app, m),
         Ev::Mouse(event) => {
-            if app.mode == Mode::Conversation {
-                app.messages.mouse(event);
-                if app.messages.is_focused() {
-                    dismiss_completion(app);
-                }
-            } else {
-                let key = match event.kind {
-                    MouseEventKind::ScrollUp => KeyCode::Up,
-                    MouseEventKind::ScrollDown => KeyCode::Down,
-                    _ => return Action::None,
-                };
-                app.navigation.key(key, app.trace.items.len());
+            app.messages.mouse(event);
+            if app.messages.is_focused() {
+                dismiss_completion(app);
             }
             Action::None
         }
         Ev::Paste(p) => {
-            if app.mode == Mode::Conversation {
-                app.messages.bottom();
-                let p = p.replace("\r\n", "\n").replace('\r', "\n");
-                input_insert(app, &crate::ui::clean_line(&p));
-            }
+            app.messages.edit();
+            let p = p.replace("\r\n", "\n").replace('\r', "\n");
+            input_insert(app, &crate::ui::clean_line(&p));
             Action::None
         }
         Ev::Key(k) => key(app, k),
@@ -85,7 +78,7 @@ fn msg(app: &mut App, m: Msg) -> Action {
             app.status.task = Some(Task {
                 recorded_end: false,
                 elapsed: Duration::ZERO,
-                phase: "Waiting for model".into(),
+                phase: Phase::Waiting,
                 preview: String::new(),
                 queued: Default::default(),
             });
@@ -104,7 +97,12 @@ fn msg(app: &mut App, m: Msg) -> Action {
                 if !t.queued.is_empty() {
                     app.rows.push(Row::Note(
                         crate::ui::Sev::Warn,
-                        format!("Undelivered messages: {} · ↑ to recall", t.queued.len()),
+                        format!(
+                            "{} {} · {}",
+                            tr("Undelivered messages:", "未送达消息"),
+                            t.queued.len(),
+                            tr("↑ to recall", "↑ 恢复")
+                        ),
                     ))
                 }
                 if !t.recorded_end {
@@ -125,10 +123,7 @@ fn key(app: &mut App, k: KeyEvent) -> Action {
     if k.kind == KeyEventKind::Release {
         return Action::None;
     }
-    match app.mode {
-        Mode::Conversation => input_mode(app, k),
-        Mode::Trace => browse_mode(app, k),
-    }
+    input_mode(app, k)
 }
 
 fn ctrl_c_ladder(app: &mut App) -> Action {
@@ -144,8 +139,19 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
     if k.code == KeyCode::Char('y') && k.modifiers.contains(KeyModifiers::CONTROL) {
         return app.messages.copy().map_or(Action::None, Action::Copy);
     }
+    if k.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(k.code, KeyCode::Char('_' | '/' | '7'))
+    {
+        app.messages.edit();
+        undo(app);
+        dismiss_completion(app);
+        return Action::None;
+    }
     // Cancel first, then exit.
     if matches!(k.code, KeyCode::Char('c')) && k.modifiers.contains(KeyModifiers::CONTROL) {
+        if k.kind == KeyEventKind::Repeat {
+            return Action::None;
+        }
         if app.working() {
             return ctrl_c_ladder(app);
         } else {
@@ -210,9 +216,14 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
         KeyCode::Enter => {
             let line = app.input.text.trim().to_string();
             if app.working() && line.starts_with('/') {
+                app.messages.notify();
                 app.rows.push(Row::Note(
                     crate::ui::Sev::Warn,
-                    "Commands are unavailable while a task runs".into(),
+                    tr(
+                        "Commands are unavailable while a task runs",
+                        "运行期间无法执行命令",
+                    )
+                    .into(),
                 ));
                 return Action::None;
             }
@@ -224,12 +235,9 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
             if line.is_empty() {
                 return Action::None;
             }
-            app.input.history.push(line.clone());
-            app.messages.bottom();
-            input_clear(app);
-
-            // submitting a slash command closes the menu — its work is done
-            dismiss_completion(app);
+            if app.cancel_sent || app.status.task.as_ref().is_some_and(|t| t.recorded_end) {
+                return Action::None;
+            }
             Action::Submit(line)
         }
         // A control character is not text. A terminal that reports a text
@@ -310,42 +318,12 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
             Action::None
         }
         KeyCode::Char('o') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-            // entering browse dismisses any menu — the overlay has its
-            // own affordances, the completion has nothing to point at
             dismiss_completion(app);
-            browse(app);
+            app.messages.toggle_task(&app.rows);
             Action::None
         }
         _ => Action::None,
     }
-}
-
-fn browse_mode(app: &mut App, k: KeyEvent) -> Action {
-    if matches!(k.code, KeyCode::Char('c')) && k.modifiers.contains(KeyModifiers::CONTROL) {
-        if app.working() {
-            return ctrl_c_ladder(app);
-        } else {
-            app.mode = Mode::Conversation;
-        }
-        return Action::None;
-    }
-    match k.code {
-        KeyCode::Char('o') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.mode = Mode::Conversation
-        }
-        KeyCode::Char('q') | KeyCode::Esc => {
-            if app.navigation.detail.take().is_none() {
-                app.mode = Mode::Conversation
-            }
-        }
-        key => app.navigation.key(key, app.trace.items.len()),
-    }
-    Action::None
-}
-
-fn browse(app: &mut App) {
-    app.navigation.detail = None;
-    app.mode = Mode::Trace;
 }
 
 #[cfg(test)]
@@ -377,7 +355,15 @@ mod tests {
     }
 
     fn drive(app: &mut App, evs: Vec<Ev>) -> Vec<Action> {
-        evs.into_iter().map(|e| update(app, e)).collect()
+        evs.into_iter()
+            .map(|e| {
+                let action = update(app, e);
+                if let Action::Submit(s) = &action {
+                    accepted(app, s.clone())
+                }
+                action
+            })
+            .collect()
     }
 
     /// Type a string the way a person types it: every character is its
@@ -391,6 +377,52 @@ mod tests {
             }
             drive(app, vec![key(KeyCode::Char(c), KeyModifiers::NONE)]);
         }
+    }
+
+    #[test]
+    fn paste_clear_and_undo_keep_a_grapheme_aligned_draft() {
+        let mut app = App::new();
+        type_str(&mut app, "ab");
+        app.input.cursor = 1;
+        let block = "精卫 👩‍💻\r\n".repeat(1000);
+        assert_eq!(update(&mut app, Ev::Paste(block)), Action::None);
+        assert_eq!(app.input.text.matches('\n').count(), 1000);
+        let frame = super::super::view::pane(&app, 80, 24);
+        assert_eq!(frame.lines.len(), 11);
+        let undo = || key(KeyCode::Char('_'), KeyModifiers::CONTROL);
+        let pasted = app.input.text.clone();
+        update(&mut app, key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        update(&mut app, undo());
+        assert_eq!(app.input.text, pasted);
+        update(&mut app, undo());
+        assert_eq!(app.input.text, "ab");
+        assert_eq!(app.input.cursor, 1);
+        app.input.history.push("old".into());
+        app.input.hist_pos = 1;
+        drive(
+            &mut app,
+            vec![
+                key(KeyCode::Up, KeyModifiers::NONE),
+                key(KeyCode::Down, KeyModifiers::NONE),
+            ],
+        );
+        assert_eq!(app.input.cursor, 1);
+    }
+
+    #[test]
+    fn cancel_repeat_and_submit_while_stopping_leave_the_draft_intact() {
+        let mut a = App::new();
+        update(&mut a, Ev::Msg(Msg::TaskBegin));
+        type_str(&mut a, "keep");
+        let cancel = |kind| key_kind(KeyCode::Char('c'), KeyModifiers::CONTROL, kind);
+        assert_eq!(update(&mut a, cancel(KeyEventKind::Press)), Action::Cancel);
+        update(&mut a, cancel(KeyEventKind::Repeat));
+        assert!(!a.quit);
+        assert_eq!(
+            update(&mut a, key(KeyCode::Enter, KeyModifiers::NONE)),
+            Action::None
+        );
+        assert_eq!(a.input.text, "keep");
     }
 
     // ---- the editor ----
@@ -685,6 +717,7 @@ mod tests {
                 },
             ],
             CompletionKind::EffortArg => vec![],
+            CompletionKind::ThemeArg | CompletionKind::LanguageArg => vec![],
             CompletionKind::ModelArg => vec![
                 CompletionItem {
                     insert: "mini-fast".into(),
@@ -1169,26 +1202,6 @@ mod tests {
         a.input.cursor = 0;
         drive(&mut a, vec![key(KeyCode::End, KeyModifiers::NONE)]);
         assert_eq!(a.input.cursor, "one".len(), "End stops at the line break");
-    }
-
-    /// Ctrl-C in the overlay follows the same ladder as in the REPL while
-    /// a task runs, and leaves the overlay when there is nothing to
-    /// cancel.
-    #[test]
-    fn a_control_c_in_browse_cancels_while_working_and_leaves_otherwise() {
-        let mut a = App::new();
-        drive(&mut a, vec![key(KeyCode::Char('o'), KeyModifiers::CONTROL)]);
-        assert_eq!(a.mode, Mode::Trace);
-        drive(&mut a, vec![Ev::Msg(Msg::TaskBegin)]);
-        let acts = drive(&mut a, vec![key(KeyCode::Char('c'), KeyModifiers::CONTROL)]);
-        assert_eq!(acts, vec![Action::Cancel], "the ladder starts");
-        assert!(a.cancel_sent);
-        // idle: Ctrl-C leaves the overlay
-        let mut b = App::new();
-        drive(&mut b, vec![key(KeyCode::Char('o'), KeyModifiers::CONTROL)]);
-        let acts = drive(&mut b, vec![key(KeyCode::Char('c'), KeyModifiers::CONTROL)]);
-        assert_eq!(acts, vec![Action::None]);
-        assert_eq!(b.mode, Mode::Conversation, "the overlay closes");
     }
 
     /// With no history behind it, the recall keys do nothing.

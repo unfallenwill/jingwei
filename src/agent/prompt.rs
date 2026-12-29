@@ -6,8 +6,8 @@ Read existing material before editing it and verify changes by reading the affec
 You cannot run commands, builds, or tests. Never claim to have run them. \
 Use the user's language unless they request another.";
 
-const TUI: &str = "The user is working in an interactive terminal. The conversation renders Markdown as you write. Text accompanying tool calls appears above a compact, expandable list of actions. \
-These summaries stay in the conversation above your final answer. The user can inspect tool inputs and results inline or in Trace. \
+const TUI: &str = "The user is working in an interactive terminal. The conversation renders Markdown as you write. An expandable summary above your final answer lets the user inspect public progress, tool inputs and results inline. \
+Give each tool call a short public description of its purpose in the user's language. Reserve progress messages for goals, findings and changes of direction. \
 They can interrupt or send a follow-up. A follow-up reaches you on the next turn, after the current batch of tools has finished.";
 
 const PLAIN: &str = "This run is non-interactive. Only your final answer goes to standard output. \

@@ -1,7 +1,7 @@
 //! Layout shared by the interactive transcript and the fixed composer.
 use super::{
     conversation::{clean, text},
-    model::{App, Completion, Row, Task},
+    model::{App, Completion, Phase, Row, Task},
 };
 use super::{markdown, theme::*};
 use crate::ui::{disp_width, elapsed_str, truncate_cols, wrap_cols, Usage};
@@ -43,25 +43,30 @@ fn status_row(app: &App, w: usize) -> Line<'static> {
     if !info.model.is_empty() {
         identity.push_span(Span::styled(
             info.model.replace(char::is_control, " "),
-            THEME.secondary,
+            theme().secondary,
         ));
     }
     if !info.effort.is_empty() {
         if !identity.spans.is_empty() {
-            identity.push_span(Span::styled(SEPARATOR, THEME.muted));
+            identity.push_span(Span::styled(SEPARATOR, theme().muted));
         }
-        identity.push_span(Span::styled(info.effort, THEME.muted));
+        identity.push_span(Span::styled(info.effort, theme().muted));
     }
     let mut usage = Line::default();
     let used = app.status.turn.context_in();
     if info.context_limit > 0 && used > 0 {
         // Warn at 90% using the actual count, independent of display rounding.
         let near_limit = used >= info.context_limit - info.context_limit / 10;
-        let label = format!("ctx {}/{}", humanize(used), humanize(info.context_limit));
+        let label = format!(
+            "{} {}/{}",
+            tr("ctx", "上下文"),
+            humanize(used),
+            humanize(info.context_limit)
+        );
         let gauge = if near_limit {
-            Span::styled(format!("! {label}"), THEME.warning)
+            Span::styled(format!("! {label}"), theme().warning)
         } else {
-            Span::styled(label, THEME.muted)
+            Span::styled(label, theme().muted)
         };
         if gauge.width() > w {
             return Line::default();
@@ -74,7 +79,10 @@ fn status_row(app: &App, w: usize) -> Line<'static> {
         } else {
             SEPARATOR
         };
-        let cache = Span::styled(format!("cache {rate:.2}%{suffix}"), THEME.muted);
+        let cache = Span::styled(
+            format!("{} {rate:.2}%{suffix}", tr("cache", "缓存")),
+            theme().muted,
+        );
         if cache.width() + usage.width() <= w {
             usage.spans.insert(0, cache);
         }
@@ -154,7 +162,7 @@ fn tail(s: &str, w: usize) -> String {
 fn assistant_lines(source: &str, w: usize, out: &mut Vec<Line<'static>>) {
     let start = out.len();
     let indent = inset(w);
-    markdown::render(source.trim_end(), w - indent, &THEME, out);
+    markdown::render(source.trim_end(), w - indent, theme(), out);
     assistant_inset(&mut out[start..], w, true);
 }
 
@@ -167,7 +175,7 @@ fn assistant_inset(lines: &mut [Line<'static>], w: usize, mut first: bool) {
                 } else {
                     "  "
                 };
-                line.spans.insert(0, Span::styled(prefix, THEME.strong));
+                line.spans.insert(0, Span::styled(prefix, theme().strong));
                 first = false;
             }
         }
@@ -192,11 +200,15 @@ fn activity(app: &App, w: usize, h: usize) -> Vec<Line<'static>> {
             } else {
                 String::new()
             };
-            let label = format!("⏳ queued · {}", first.replace(char::is_control, " "));
+            let label = format!(
+                "{} · {}",
+                tr("⏳ queued", "排队中"),
+                first.replace(char::is_control, " ")
+            );
             let preview = fit(&label, w.saturating_sub(suffix.len()));
             lines.push(Line::styled(
                 fit(&format!("{preview}{suffix}"), w),
-                THEME.secondary,
+                theme().secondary,
             ))
         }
     }
@@ -204,47 +216,108 @@ fn activity(app: &App, w: usize, h: usize) -> Vec<Line<'static>> {
 }
 
 fn activity_status(app: &App, task: &Task, w: usize) -> Line<'static> {
-    let phase = if app.cancel_sent {
-        "Cancelling"
-    } else {
-        &task.phase
-    };
-    let phase = phase.replace(char::is_control, " ");
     let duration = format!(" · {}", elapsed_str(task.elapsed));
-    let space = w.saturating_sub(if w >= disp_width(&duration) + 4 {
-        disp_width(&duration) + 2
+    let show_time = w >= disp_width(&duration) + 4;
+    let width = w.saturating_sub(if show_time { disp_width(&duration) } else { 0 });
+    let label = if app.cancel_sent {
+        tr("Cancelling", "已请求停止").into()
     } else {
-        2
-    });
-    let label = if let Some((action, path)) = phase.split_once(' ') {
-        let rest = space.saturating_sub(disp_width(action) + 1);
-        format!("{action} {}", tail(path, rest))
-    } else {
-        phase
+        match &task.phase {
+            Phase::Waiting => tr("Waiting for model", "等待模型响应").into(),
+            Phase::Thinking => tr("Thinking", "正在思考").into(),
+            Phase::Responding => tr("Responding", "正在回复").into(),
+            Phase::Finishing => tr("Finishing", "正在结束").into(),
+            Phase::Retrying { attempt, limit } => {
+                format!("{} {attempt}/{limit}", tr("Retrying request", "重试请求"))
+            }
+            Phase::Tool(id) => {
+                let call = app.trace.call(id);
+                let action = match call.and_then(|c| c["name"].as_str()) {
+                    Some("Read") => tr("Reading", "正在读取"),
+                    Some("Edit") => tr("Editing", "正在修改"),
+                    Some("Glob") => tr("Finding", "正在查找"),
+                    Some("Grep") => tr("Searching", "正在搜索"),
+                    _ => tr("Running", "正在执行"),
+                };
+                let target = call
+                    .and_then(|c| {
+                        c["input"]["pattern"]
+                            .as_str()
+                            .or_else(|| c["input"]["path"].as_str())
+                    })
+                    .unwrap_or("")
+                    .replace(char::is_control, " ");
+                format!(
+                    "{action} {}",
+                    tail(&target, width.saturating_sub(3 + disp_width(action)))
+                )
+            }
+        }
     };
-    let dot = ["∙", "•", "●", "•"][(task.elapsed.as_millis() / 240 % 4) as usize];
-    let mut activity = vec![Span::styled(fit(&format!("{dot} "), w), THEME.active)];
-    let label = fit(&label, space);
-    let (verb, target) = label.split_at(label.find(' ').unwrap_or(label.len()));
-    activity.push(Span::styled(verb.to_owned(), THEME.secondary));
-    activity.push(Span::styled(target.to_owned(), THEME.muted));
-    if w >= disp_width(&duration) + 4 {
-        activity.push(Span::styled(duration, THEME.muted));
-    }
-    let mut status = Line::from(activity);
-    let hint = if app.cancel_sent {
-        "Ctrl+C Exit"
+    let style = if app.cancel_sent || matches!(task.phase, Phase::Retrying { .. }) {
+        theme().warning
     } else {
-        "Ctrl+C Cancel"
+        theme().active
+    };
+    let mut status = Line::from(Span::styled(fit(&format!("◆ {label}"), width), style));
+    if show_time {
+        status.push_span(Span::styled(duration, theme().muted));
+    }
+    let hint = if app.cancel_sent {
+        tr("Ctrl+C Exit", "Ctrl+C 退出")
+    } else {
+        tr("Ctrl+C Cancel", "Ctrl+C 停止")
     };
     let spare = w.saturating_sub(status.width() + disp_width(hint));
     if spare >= 2 {
         status.push_span(Span::styled(
             format!("{}{hint}", " ".repeat(spare)),
-            THEME.muted,
+            theme().muted,
         ));
     }
     status
+}
+
+fn footer(app: &App, w: usize) -> Line<'static> {
+    let hint = if let Some(menu) = &app.completion {
+        if menu.explicit {
+            tr(
+                "Enter Execute  ↑↓ Select  Esc Close",
+                "Enter 执行  ↑↓ 选择  Esc 收起",
+            )
+        } else {
+            tr(
+                "Tab Complete  ↑↓ Select  Esc Close",
+                "Tab 补全  ↑↓ 选择  Esc 收起",
+            )
+        }
+    } else if app.cancel_sent || app.status.task.as_ref().is_some_and(|t| t.recorded_end) {
+        tr("Finishing · Draft kept", "正在结束 · 已保留草稿")
+    } else if app.working() {
+        if app.input.text.trim_start().starts_with('/') {
+            tr("Commands unavailable while running", "运行期间无法执行命令")
+        } else {
+            tr("Enter Queue  Ctrl+O Tools", "Enter 加入队列  Ctrl+O 过程")
+        }
+    } else {
+        tr(
+            "Enter Send  / Commands  Ctrl+J Newline  Ctrl+O Tools",
+            "Enter 发送  / 命令  Ctrl+J 换行  Ctrl+O 过程",
+        )
+    };
+    let hint = if disp_width(hint) + 2 > w && !app.working() && app.completion.is_none() {
+        tr("Enter Send  / Commands", "Enter 发送  / 命令")
+    } else {
+        hint
+    };
+    let mut line = Line::styled(fit(&format!("  {hint}"), w), theme().muted);
+    let room = w.saturating_sub(line.width());
+    if room > 5 {
+        let rest = status_row(app, room - 2);
+        line.push_span(Span::raw("  "));
+        line.spans.extend(rest.spans);
+    }
+    line
 }
 
 pub fn pane(app: &App, w: u16, h: u16) -> Pane {
@@ -264,14 +337,17 @@ pub fn pane(app: &App, w: u16, h: u16) -> Pane {
         lines.push(Line::default());
     }
     if h >= 4 {
-        lines.push(composer_edge(w, &THEME));
+        lines.push(composer_edge(w, theme()));
     }
     let reserve = if !app.rows.is_empty() || app.working() {
         2
     } else {
         0
     };
-    let cap = h.saturating_sub(lines.len() + 2 + reserve).max(1);
+    let cap = h
+        .saturating_sub(lines.len() + 2 + reserve)
+        .min(h / 3)
+        .clamp(1, 8);
     let (rows, caret_row, caret_col) = input_rows(app, w, cap);
     let cursor = Some(Cursor {
         row: (lines.len() + caret_row) as u16,
@@ -280,10 +356,10 @@ pub fn pane(app: &App, w: u16, h: u16) -> Pane {
     lines.extend(rows);
 
     if h >= 3 {
-        lines.push(composer_edge(w, &THEME));
+        lines.push(composer_edge(w, theme()));
     }
     if h >= 2 {
-        lines.push(status_row(app, w));
+        lines.push(footer(app, w));
     }
     Pane { lines, cursor }
 }
@@ -291,8 +367,11 @@ pub fn pane(app: &App, w: u16, h: u16) -> Pane {
 fn menu_rows(c: &Completion, w: usize, limit: usize) -> Vec<Line<'static>> {
     if c.candidates.is_empty() {
         return vec![Line::styled(
-            fit(&format!("  (no matches for /{})", c.prefix), w),
-            THEME.muted,
+            fit(
+                &format!("  ({} /{})", tr("no matches for", "无匹配命令"), c.prefix),
+                w,
+            ),
+            theme().muted,
         )];
     }
     let start = (c.selected + 1).saturating_sub(limit);
@@ -310,17 +389,24 @@ fn menu_rows(c: &Completion, w: usize, limit: usize) -> Vec<Line<'static>> {
             let room = w.saturating_sub(INDENT + disp_width(&label) + INDENT);
             let mut spans = vec![
                 if selected {
-                    Span::styled(SELECTED, THEME.focus)
+                    Span::styled(SELECTED, theme().focus)
                 } else {
                     Span::raw(" ")
                 },
                 Span::raw(" "),
-                Span::styled(label, if selected { THEME.strong } else { THEME.text }),
+                Span::styled(
+                    label,
+                    if selected {
+                        theme().strong
+                    } else {
+                        theme().text
+                    },
+                ),
             ];
             if !item.description.is_empty() && room > 0 {
                 spans.push(Span::styled(
                     format!("  {}", fit(&item.description, room)),
-                    THEME.muted,
+                    theme().muted,
                 ));
             }
             Line::from(spans)
@@ -361,9 +447,18 @@ fn user_message(text: &str, w: usize, style: Style, out: &mut Vec<Line<'static>>
     if style.bg.is_some() {
         out.push(padding(style));
     }
+    let mut first = true;
     for line in clean(text).split('\n') {
         for chunk in wrap_cols(line, user_text_width(w)) {
-            out.push(user_line(&chunk, w, style));
+            if first && inset(w) > 0 {
+                out.push(
+                    Line::from(vec![Span::styled(PROMPT, theme().muted), Span::raw(chunk)])
+                        .style(style),
+                );
+            } else {
+                out.push(user_line(&chunk, w, style));
+            }
+            first = false;
         }
     }
     if style.bg.is_some() {
@@ -371,68 +466,63 @@ fn user_message(text: &str, w: usize, style: Style, out: &mut Vec<Line<'static>>
     }
 }
 
-/// Window the draft around the caret, both horizontally and vertically.
+/// Soft wrap at grapheme boundaries. Only allocate text for visible rows.
 fn input_rows(app: &App, w: usize, cap: usize) -> (Vec<Line<'static>>, usize, usize) {
-    let text = &app.input.text;
-    let i = app.input.caret();
-    let lines: Vec<&str> = text.split('\n').collect();
-    let line_idx = text[..i].matches('\n').count();
-    let line_start = text[..i].rfind('\n').map(|p| p + 1).unwrap_or(0);
-    let off = i - line_start; // byte offset of the caret within its line
-
-    // the vertical window: the last `cap` rows, slid up to keep the caret
-    let start = if lines.len() <= cap {
-        0
-    } else {
-        (lines.len() - cap).min(line_idx)
-    };
-
-    let gutter_w = inset(w);
-    let avail = user_text_width(w);
-    let mut rows = vec![];
-    let mut caret_row = 0;
-    let mut caret_col = gutter_w;
-    for (j, l) in lines.iter().enumerate().skip(start).take(cap) {
-        let shown = if j == line_idx {
-            let (shown, col) = line_window(l, off, avail);
-            caret_row = j - start;
-            caret_col = gutter_w + col;
-            shown
-        } else {
-            fit(l, avail)
-        };
-        rows.push(draft_line(shown, w, j == start, &THEME));
-    }
-    (rows, caret_row, caret_col)
-}
-
-/// The caret's row, horizontally windowed: when the text before the caret
-/// is wider than the row, drop whole graphemes from the front so the caret
-/// stays visible. Returns the shown text and the caret's column within it.
-fn line_window(line: &str, off: usize, avail: usize) -> (String, usize) {
     use unicode_segmentation::UnicodeSegmentation;
-    let before = &line[..off.min(line.len())];
-    if disp_width(before) <= avail.saturating_sub(1) {
-        let col = disp_width(before);
-        return (fit(line, avail), col);
-    }
-    let mut start = off;
-    let mut width = 0;
-    for (s, g) in line[..off].grapheme_indices(true).rev() {
-        let gw = disp_width(g).max(1);
-        if width + gw > avail.saturating_sub(4) {
-            break;
+    let full = &app.input.text;
+    let at = app.input.caret();
+    // At most cap physical lines on either side can affect the visible rows.
+    let first = full[..at]
+        .rmatch_indices('\n')
+        .nth(cap - 1)
+        .map_or(0, |(i, _)| i + 1);
+    let last = full[at..]
+        .match_indices('\n')
+        .nth(cap)
+        .map_or(full.len(), |(i, _)| at + i);
+    let text = &full[first..last];
+    let caret = at - first;
+    let avail = user_text_width(w);
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut cols = 0;
+    let mut cursor = (0, 0);
+    for (at, g) in text.grapheme_indices(true) {
+        let width = disp_width(g).max(1);
+        if g != "\n" && cols > 0 && cols + width > avail {
+            rows.push(&text[start..at]);
+            start = at;
+            cols = 0;
         }
-        width += gw;
-        start = s;
+        if at == caret {
+            cursor = (rows.len(), cols)
+        }
+        if g == "\n" {
+            rows.push(&text[start..at]);
+            start = at + 1;
+            cols = 0;
+        } else {
+            cols += width;
+        }
     }
-    (
-        format!(
-            "…{}",
-            truncate_cols(&line[start..], avail.saturating_sub(1))
-        ),
-        width + 1,
-    )
+    if caret == text.len() {
+        if cols >= avail {
+            rows.push(&text[start..]);
+            start = text.len();
+            cols = 0;
+        }
+        cursor = (rows.len(), cols);
+    }
+    rows.push(&text[start..]);
+    let top = rows.len().saturating_sub(cap).min(cursor.0);
+    let lines = rows
+        .into_iter()
+        .skip(top)
+        .take(cap)
+        .enumerate()
+        .map(|(i, row)| draft_line(fit(row, avail), w, i == 0, theme()))
+        .collect();
+    (lines, cursor.0 - top, inset(w) + cursor.1)
 }
 
 /// Render only the window into history. The composer remains anchored while
@@ -452,9 +542,17 @@ pub(super) fn frame(app: &mut App, w: u16, h: u16) -> Pane {
     if app.messages.is_focused() {
         bottom.cursor = None;
     }
+    app.messages.hint_row = None;
     if h >= 2 {
         if let Some(hint) = app.messages.hint() {
-            *bottom.lines.last_mut().unwrap() = Line::styled(fit(hint, w as usize), THEME.muted);
+            let line = Line::styled(fit(hint, w as usize), theme().muted);
+            if gap > 0 && !app.messages.is_focused() {
+                app.messages.hint_row = Some(room - 1);
+                lines[room - 1] = line;
+            } else {
+                app.messages.hint_row = Some(h as usize - 1);
+                *bottom.lines.last_mut().unwrap() = line;
+            }
         }
     }
     lines.extend(bottom.lines);
@@ -478,7 +576,7 @@ fn transcript_tail(app: &App, w: usize, n: usize) -> Vec<Line<'static>> {
 
 fn row_lines(row: &Row, w: usize, out: &mut Vec<Line<'static>>) {
     match row {
-        Row::UserMessage(t) => user_message(t, w, THEME.user, out),
+        Row::UserMessage(t) => user_message(t, w, theme().user, out),
 
         Row::File(kind, path, note) => {
             let note = if w >= disp_width(note) + 12 {
@@ -490,26 +588,26 @@ fn row_lines(row: &Row, w: usize, out: &mut Vec<Line<'static>>) {
             let path = tail(&path.replace(char::is_control, " "), cols);
             let gap = " ".repeat(cols.saturating_sub(disp_width(&path)));
             let mark = if kind == "!" {
-                THEME.warning
+                theme().warning
             } else if kind == "↺" {
-                THEME.muted
+                theme().muted
             } else {
-                THEME.edit
+                theme().secondary
             };
             out.push(Line::from(vec![
                 Span::styled(format!("{kind}  "), mark),
-                Span::styled(path, THEME.secondary),
-                Span::styled(format!("{gap} {note}"), THEME.muted),
+                Span::styled(path, theme().secondary),
+                Span::styled(format!("{gap} {note}"), theme().muted),
             ]))
         }
         Row::Note(sev, t) => {
             let (label, style) = match sev {
-                crate::ui::Sev::Err => ("Error  ", THEME.error),
-                crate::ui::Sev::Warn => ("Warning  ", THEME.warning),
+                crate::ui::Sev::Err => (tr("Error  ", "错误  "), theme().error),
+                crate::ui::Sev::Warn => (tr("Warning  ", "警告  "), theme().warning),
             };
             let mut first = true;
-            let prefix = if w > label.len() + 1 {
-                label.len()
+            let prefix = if w > disp_width(label) + 1 {
+                disp_width(label)
             } else {
                 out.extend(
                     wrap_cols(label.trim(), w)
@@ -527,7 +625,7 @@ fn row_lines(row: &Row, w: usize, out: &mut Vec<Line<'static>>) {
                     };
                     out.push(Line::from(vec![
                         Span::styled(head, style),
-                        Span::styled(text, THEME.text),
+                        Span::styled(text, theme().text),
                     ]));
                     first = false;
                 }
@@ -539,9 +637,9 @@ fn row_lines(row: &Row, w: usize, out: &mut Vec<Line<'static>>) {
         }
         Row::Line(t) | Row::Summary(t) => {
             let (style, padding) = if matches!(row, Row::Summary(_)) {
-                (THEME.muted, inset(w))
+                (theme().muted, inset(w))
             } else {
-                (THEME.text, 0)
+                (theme().text, 0)
             };
             for l in clean(t).split('\n') {
                 out.extend(
@@ -738,7 +836,7 @@ mod tests {
                 .find(|s| s.content == "test-model")
                 .unwrap()
                 .style,
-            THEME.secondary
+            theme().secondary
         );
         assert_eq!(
             bar.spans
@@ -746,7 +844,7 @@ mod tests {
                 .find(|s| s.content == "high")
                 .unwrap()
                 .style,
-            THEME.muted
+            theme().muted
         );
         app.status.turn.cache_read = 1;
         for w in [20, 40, 80, 120] {
@@ -755,7 +853,7 @@ mod tests {
             let highlighted: Vec<_> = bar
                 .spans
                 .iter()
-                .filter(|s| s.style == THEME.warning)
+                .filter(|s| s.style == theme().warning)
                 .collect();
             assert_eq!(highlighted.len(), 1);
             assert_eq!(highlighted[0].content, "! ctx 900.0k/1.0M");
@@ -763,15 +861,15 @@ mod tests {
     }
 
     #[test]
-    fn only_the_activity_dot_changes_before_the_first_second() {
+    fn activity_is_stable_before_the_first_second() {
         let mut app = App::new();
         update(&mut app, Ev::Msg(Msg::TaskBegin));
         let first = activity(&app, 80, 24).remove(0);
-        for (index, dot) in ["∙ ", "• ", "● ", "• "].iter().enumerate() {
+        for index in 0..4 {
             app.status.task.as_mut().unwrap().elapsed =
                 std::time::Duration::from_millis(index as u64 * 240);
             let row = activity(&app, 80, 24).remove(0);
-            assert_eq!(row.spans[0], Span::styled(*dot, THEME.active));
+            assert_eq!(row, first);
             assert_eq!(row.width(), first.width());
             assert_eq!(&row.spans[1..], &first.spans[1..]);
         }
@@ -869,19 +967,21 @@ mod tests {
             update(&mut a, key(KeyCode::Enter, KeyModifiers::NONE)),
             Action::Submit("> 精卫".into())
         );
+        assert_eq!(a.input.text, "> 精卫");
+        super::super::input::accepted(&mut a, "> 精卫".into());
         assert_eq!(a.input.history, ["> 精卫"]);
         a.rows.push(Row::UserMessage(a.input.history[0].clone()));
         let history = flush_lines(&a, 18, 0);
         assert_eq!(draft.lines[1].to_string(), "❯ > 精卫");
-        let pad = usize::from(THEME.user.bg.is_some());
-        assert_eq!(history[pad].to_string(), "  > 精卫");
+        let pad = usize::from(theme().user.bg.is_some());
+        assert_eq!(history[pad].to_string(), "❯ > 精卫");
         assert_eq!(draft.cursor.unwrap().col, 8);
         let narrow = flush_lines(&a, 6, 0);
-        assert_eq!(texts_of(&narrow[pad..pad + 2]), ["  > 精", "  卫"]);
+        assert_eq!(texts_of(&narrow[pad..pad + 2]), ["❯ > 精", "  卫"]);
     }
 
     #[test]
-    fn user_padding_surrounds_the_whole_message_including_wrapped_lines_and_empty_drafts() {
+    fn user_background_pads_the_whole_message_once_like_the_draft() {
         use ratatui::{buffer::Buffer, layout::Rect, text::Text, widgets::Widget};
         for light in [false, true] {
             let t = Theme::new(true, light);
@@ -889,7 +989,7 @@ mod tests {
             user_message("精卫填海中\n第二行", 12, t.user, &mut lines);
             assert_eq!(
                 texts_of(&lines),
-                [" ", "  精卫填海", "  中", "  第二行", " "]
+                [" ", "❯ 精卫填海", "  中", "  第二行", " "]
             );
             lines.extend([
                 composer_edge(12, &t),
@@ -901,7 +1001,10 @@ mod tests {
             Text::from(lines).render(area, &mut buffer);
             assert_eq!(buffer[(0, 6)].symbol(), "❯");
             assert_eq!(buffer[(0, 6)].fg, t.prompt.fg.unwrap());
-            assert_eq!(buffer[(0, 1)].symbol(), " ");
+            assert_eq!(buffer[(0, 1)].symbol(), "❯");
+            for y in [0, 4] {
+                assert_eq!(buffer[(0, y)].symbol(), " ");
+            }
             for y in 0..area.height {
                 for x in [0, 2, 10, 11] {
                     assert_eq!(buffer[(x, y)].bg, t.user.bg.unwrap(), "{x}, {y}");
@@ -914,7 +1017,7 @@ mod tests {
     fn a_resize_reflows_the_message_inside_the_same_padding() {
         let mut app = App::new();
         app.rows.push(Row::UserMessage("第一行第二行".into()));
-        let pad = usize::from(THEME.user.bg.is_some());
+        let pad = usize::from(theme().user.bg.is_some());
         for (w, count) in [(24, 1), (10, 2)] {
             let history = flush_lines(&app, w, 0);
             assert_eq!(history.len(), count + 2 * pad);
@@ -935,7 +1038,7 @@ mod tests {
                 let pane = frame(&mut app, w, h);
                 let input = pane.cursor.unwrap().row as usize;
                 assert_eq!(input, h as usize - 3);
-                assert_eq!(pane.lines[input - 1], composer_edge(w as usize, &THEME));
+                assert_eq!(pane.lines[input - 1], composer_edge(w as usize, theme()));
                 assert_eq!(pane.lines[input - 2], Line::default());
                 let preceding = pane.lines[input - 3].to_string();
                 assert!(
@@ -979,7 +1082,7 @@ mod tests {
         let p = pane(&a, 80, 24);
         let texts = texts_of(&p.lines);
         assert_eq!(texts.len(), 4, "rule, input, rule, bar: {texts:?}");
-        let frame = if THEME.input.bg.is_some() {
+        let frame = if theme().input.bg.is_some() {
             " ".into()
         } else {
             "─".repeat(80)
@@ -988,7 +1091,7 @@ mod tests {
         assert_eq!(texts[1], "❯ ");
         assert_eq!(texts[2], frame);
         for row in &p.lines[..3] {
-            assert_eq!(row.style.bg, THEME.input.bg);
+            assert_eq!(row.style.bg, theme().input.bg);
         }
         assert_eq!(p.lines[3].style.bg, None);
         assert_eq!(
@@ -1049,9 +1152,9 @@ mod tests {
                 "the top rule only follows the menu: {t:?}"
             );
         }
-        assert_eq!(open[top_rule_open], composer_edge(80, &THEME).to_string());
+        assert_eq!(open[top_rule_open], composer_edge(80, theme()).to_string());
         assert_eq!(open[input_row_open], "❯ /");
-        assert_eq!(open[open.len() - 2], composer_edge(80, &THEME).to_string());
+        assert_eq!(open[open.len() - 2], composer_edge(80, theme()).to_string());
 
         // Esc dismisses the menu — the frame is back at the bottom of the pane.
         dismiss_completion(&mut a);
@@ -1069,7 +1172,7 @@ mod tests {
             closed[1], open[input_row_open],
             "the input row is the same content, just higher up"
         );
-        assert_eq!(closed[2], composer_edge(80, &THEME).to_string());
+        assert_eq!(closed[2], composer_edge(80, theme()).to_string());
     }
 
     #[test]
@@ -1166,12 +1269,11 @@ mod tests {
             !bar.contains("total"),
             "session totals are not bar material: {bar}"
         );
-        // the bar ignores task state entirely: working changes nothing it says
-        let before = bar.clone();
+        assert!(bar.contains("Enter Send"));
         update(&mut a, Ev::Msg(Msg::TaskBegin));
         update(&mut a, Ev::Tick(super::super::model::TICK));
         let after = texts_of(&pane(&a, 80, 24).lines).pop().unwrap();
-        assert_eq!(after, before, "a running task leaves the ledger alone");
+        assert!(after.contains("Enter Queue") && after.contains("ctx 100/1.0M"));
     }
     #[test]
     fn flushed_lines_wrap_within_the_width() {
@@ -1259,24 +1361,15 @@ mod tests {
         }
     }
 
-    /// A line wider than the row scrolls under the caret: the front is
-    /// dropped and the caret stays visible.
     #[test]
-    fn a_long_line_scrolls_horizontally_to_keep_the_caret_visible() {
+    fn soft_wrap_preserves_input_and_places_caret_on_last_line() {
         let mut a = App::new();
         type_str(&mut a, &"x".repeat(50));
         let p = pane(&a, 20, 24);
-        let texts = texts_of(&p.lines);
-        assert!(
-            texts[1].starts_with("❯ …"),
-            "the front of the line is dropped: {texts:?}"
-        );
-        assert!(disp_width(&texts[1]) <= 20, "the row still fits: {texts:?}");
-        assert_eq!(
-            p.cursor.unwrap().col,
-            (INDENT + 13) as u16,
-            "the caret rides the window"
-        );
+        assert_eq!(p.cursor, Some(Cursor { row: 4, col: 4 }));
+        assert_eq!(p.lines[4].to_string(), "  xx");
+        assert!(p.lines.iter().all(|l| l.width() <= 20));
+        assert_eq!(a.input.text, "x".repeat(50));
     }
     /// A warning is not an error: it is not painted as one.
     #[test]
@@ -1306,12 +1399,12 @@ mod tests {
             .find(|l| l.spans.iter().any(|s| s.content.contains("api 429")))
             .expect("the error rendered");
         for (row, label, style) in [
-            (err, "Error", THEME.error),
-            (warn, "Warning", THEME.warning),
+            (err, "Error", theme().error),
+            (warn, "Warning", theme().warning),
         ] {
             assert_eq!(row.spans[0].content.trim(), label);
             assert_eq!(row.spans[0].style, style);
-            assert_eq!(row.spans.last().unwrap().style, THEME.text);
+            assert_eq!(row.spans.last().unwrap().style, theme().text);
         }
     }
 
@@ -1320,8 +1413,8 @@ mod tests {
         let mut a = App::new();
         a.rows.push(Row::UserMessage("first\nsecond".into()));
         let lines = flush_lines(&a, 40, 0);
-        let pad = usize::from(THEME.user.bg.is_some());
-        assert_eq!(texts_of(&lines[pad..pad + 2]), ["  first", "  second"]);
+        let pad = usize::from(theme().user.bg.is_some());
+        assert_eq!(texts_of(&lines[pad..pad + 2]), ["❯ first", "  second"]);
     }
 
     #[test]
@@ -1341,7 +1434,7 @@ mod tests {
                     let p = pane(&a, w, h);
                     assert!((1..=h as usize).contains(&p.lines.len()));
                     if h > 1 {
-                        assert_eq!(p.lines.last(), Some(&status_row(&a, w as usize)))
+                        assert_eq!(p.lines.last(), Some(&footer(&a, w as usize)))
                     }
                     if let Some(c) = p.cursor {
                         assert!(c.row < h && c.col < w)

@@ -1,8 +1,9 @@
 //! One layout supplies the viewport, keyboard navigation and mouse hit tests.
 //! Rows have stable indices. Wrapped lines record their position within a row
 //! so a resize or an arriving tool result can preserve the reader's anchor.
+use super::tr;
 use super::{
-    assistant_inset, fit, inset, markdown, operations, row_lines, text, Row, Theme, THEME,
+    assistant_inset, fit, inset, markdown, operations, row_lines, text, theme, Row, Theme,
 };
 use crate::ui::{disp_width, elapsed_str, tui::model::Report};
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
@@ -31,6 +32,7 @@ enum Part {
     Gap(usize),
     Text(usize),
     Control(Target),
+    Intent(usize, usize),
     Detail(usize, usize),
 }
 
@@ -58,6 +60,8 @@ struct Layout {
     /// End of each confirmed row. Everything after the last end is provisional.
     ends: Vec<usize>,
     stream: markdown::Stream,
+    // Keep the currently visible operations while the reader is inspecting them.
+    held: Option<(usize, usize)>,
 }
 
 impl Layout {
@@ -109,21 +113,58 @@ impl Layout {
         match row {
             Row::Group(group) => {
                 self.gap(index);
-                if let Some(intent) = &group.intent {
-                    self.assistant(index, &text(intent));
-                }
                 let target = Target::Group(index);
                 let open = expanded.contains(&target);
-                self.push(Part::Control(target), operations::summary(group, open, w));
-                if !open {
-                    return;
+                let from = if open {
+                    0
+                } else {
+                    self.held
+                        .filter(|(row, _)| *row == index)
+                        .map(|(_, from)| from)
+                        .or(group.live_from)
+                        .unwrap_or(group.calls.len())
+                };
+                let summarized = if open {
+                    &group.calls[..]
+                } else {
+                    &group.calls[..from]
+                };
+                let header = !summarized.is_empty() || group.intermediate.is_some();
+                if header {
+                    self.push(
+                        Part::Control(target),
+                        operations::summary(summarized, open, w),
+                    );
                 }
-                for (i, call) in group.calls.iter().enumerate() {
+                for (i, call) in group.calls.iter().enumerate().skip(from) {
+                    let first = i == 0
+                        || !std::sync::Arc::ptr_eq(&call.response, &group.calls[i - 1].response);
+                    if first {
+                        let source = text(&call.response);
+                        if !source.trim().is_empty() {
+                            if header || i > from {
+                                self.gap(index);
+                            }
+                            let mut lines = vec![];
+                            super::assistant_lines(&source, w, &mut lines);
+                            for line in lines {
+                                self.push(Part::Intent(index, i), line);
+                            }
+                        }
+                    }
+                    let caption = operations::description(call, w);
+                    let labeled = caption.is_some();
+                    if let Some(label) = caption {
+                        if !matches!(self.lines.last().map(|l| l.part), Some(Part::Gap(_))) {
+                            self.gap(index);
+                        }
+                        self.push(Part::Intent(index, i), label);
+                    }
                     let item = Target::Call(index, i);
                     let show = expanded.contains(&item);
                     self.push(
                         Part::Control(item),
-                        operations::item(call, show, i + 1 == group.calls.len(), w),
+                        operations::item(call, show, labeled, w),
                     );
                     if show {
                         let more = Target::More(index, i);
@@ -133,13 +174,22 @@ impl Layout {
                             self.push(Part::Detail(index, i), line);
                         }
                         if overflow {
-                            let label = if all { "▴ Show less" } else { "▸ Show all" };
+                            let label = if all {
+                                tr("▴ Show less", "▴ 收起")
+                            } else {
+                                tr("▸ Show all", "▸ 查看完整结果")
+                            };
                             let pad = if w > 21 { "        " } else { "" };
                             self.push(
                                 Part::Control(more),
-                                Line::styled(fit(&format!("{pad}{label}"), w), THEME.accent),
+                                Line::styled(fit(&format!("{pad}{label}"), w), theme().accent),
                             );
                         }
+                    }
+                }
+                if open {
+                    if let Some(answer) = &group.intermediate {
+                        self.assistant(index, &text(answer));
                     }
                 }
             }
@@ -168,6 +218,7 @@ impl Layout {
         if self.width != w {
             *self = Self {
                 width: w,
+                held: std::mem::take(&mut self.held),
                 ..Self::default()
             };
         }
@@ -190,7 +241,7 @@ impl Layout {
             self.stream = Default::default();
             return;
         }
-        let mut changed = self.stream.update(source, w - inset(w), &THEME);
+        let mut changed = self.stream.update(source, w - inset(w), theme());
         if rebuild {
             changed = 0;
         }
@@ -213,17 +264,22 @@ impl Layout {
 
 fn report_line(report: &Report, w: usize) -> Line<'static> {
     let (label, style) = match report.status {
-        Status::Completed => ("Worked for", THEME.muted),
-        Status::Cancelled if report.duration.is_none() => ("Interrupted", THEME.warning),
-        Status::Cancelled => ("Interrupted after", THEME.warning),
-        Status::Failed => ("Failed after", THEME.error),
-        Status::MaxTurns => ("Turn limit after", THEME.warning),
+        Status::Completed => (tr("Worked for", "用时"), theme().muted),
+        Status::Cancelled if report.duration.is_none() => {
+            (tr("Interrupted", "记录不完整"), theme().warning)
+        }
+        Status::Cancelled => (tr("Interrupted after", "已停止 · 用时"), theme().warning),
+        Status::Failed => (tr("Failed after", "失败 · 用时"), theme().error),
+        Status::MaxTurns => (
+            tr("Turn limit after", "达到轮次上限 · 用时"),
+            theme().warning,
+        ),
     };
     let time = report
         .duration
         .map(|d| format!(" {}", elapsed_str(d)))
         .unwrap_or_default();
-    Line::styled(fit(&format!("  {label}{time}"), w), style)
+    Line::styled(fit(&format!("◇ {label}{time}"), w), style)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -246,6 +302,18 @@ pub(crate) struct Transcript {
     press: Option<Point>,
     selection: Option<(Point, Point)>,
     reveal: Option<Target>,
+    pub(super) hint_row: Option<usize>,
+    no_process: bool,
+    return_to: Option<ReadingPosition>,
+    restore_anchor: Option<(Part, usize)>,
+}
+
+#[derive(Clone, Debug)]
+struct ReadingPosition {
+    task: usize,
+    anchor: Option<(Part, usize)>,
+    pad: usize,
+    focused: bool,
 }
 
 impl Transcript {
@@ -253,17 +321,124 @@ impl Transcript {
         self.layout.ends.truncate(row);
     }
 
+    pub fn restyle(&mut self) {
+        self.layout.width = 0;
+    }
+
+    pub fn edit(&mut self) {
+        self.focused = false;
+        self.selected = None;
+    }
+
+    fn anchor(&self) -> Option<(Part, usize)> {
+        self.layout.lines.get(self.top).map(|l| (l.part, l.offset))
+    }
+
+    pub fn toggle_task(&mut self, rows: &[Row]) {
+        // All controls in a follow-up share the first group of their run.
+        // Resolve from the viewport even when it contains only long detail rows.
+        let row = self.selected.map(Target::row).or_else(|| {
+            if !self.pinned {
+                return None;
+            }
+            let visible = &self.layout.lines[self.top.min(self.layout.lines.len())..];
+            let mut first = None;
+            for line in visible.iter().take(self.height) {
+                match line.part {
+                    Part::Control(t) => return Some(t.row()),
+                    Part::Detail(r, _) | Part::Intent(r, _) => return Some(r),
+                    Part::Text(r) | Part::Gap(r) => {
+                        first.get_or_insert(r);
+                    }
+                }
+            }
+            first
+        });
+        // A long answer can fill the entire viewport with no visible controls.
+        // Search only within the task containing that answer.
+        let at = row.unwrap_or_else(|| {
+            rows.iter()
+                .rposition(|r| matches!(r, Row::Group(_) | Row::UserMessage(_) | Row::Report(_)))
+                .unwrap_or(0)
+        });
+        let end = at.min(rows.len());
+        let start = rows[..end]
+            .iter()
+            .rposition(|r| matches!(r, Row::Report(_)))
+            .map_or(0, |i| i + 1);
+        let group = |r: &Row| match r {
+            Row::Group(g) => Some(g.task),
+            _ => None,
+        };
+        let task = rows[start..]
+            .iter()
+            .take_while(|r| !matches!(r, Row::Report(_)))
+            .find_map(group);
+        let Some(task) = task else {
+            self.no_process = true;
+            return;
+        };
+        let at = row
+            .filter(|&r| matches!(rows.get(r), Some(Row::Group(_))))
+            .unwrap_or(task);
+        let open = !self.expanded.contains(&Target::Group(at));
+        for (i, r) in rows.iter().enumerate().skip(task) {
+            if let Row::Group(g) = r {
+                if g.task != task {
+                    break;
+                }
+                if open {
+                    self.expanded.insert(Target::Group(i));
+                } else {
+                    self.expanded.remove(&Target::Group(i));
+                }
+            }
+        }
+        self.invalidate(task);
+        self.selection = None;
+        if open {
+            self.return_to = self.pinned.then(|| ReadingPosition {
+                task,
+                anchor: self.anchor(),
+                pad: self.pad,
+                focused: self.focused,
+            });
+            self.select(Target::Group(at));
+            self.reveal = self.selected;
+            self.focused = true;
+        } else if let Some(position) = self.return_to.take().filter(|pos| pos.task == task) {
+            self.selected = None;
+            self.reveal = None;
+            self.restore_anchor = position.anchor;
+            self.pad = position.pad;
+            self.focused = position.focused;
+        } else {
+            self.bottom();
+        }
+    }
+
+    pub fn dismiss_notice(&mut self) {
+        self.no_process = false;
+    }
+
     pub fn notify(&mut self) {
+        self.dismiss_notice();
         self.unread |= self.pinned || self.press.is_some();
     }
 
     pub fn bottom(&mut self) {
+        if let Some((first, _)) = self.layout.held {
+            self.invalidate(first);
+            self.layout.held = None;
+        }
         self.focused = false;
         self.pinned = false;
         self.unread = false;
         self.selection = None;
         self.press = None;
         self.selected = None;
+        self.return_to = None;
+        self.restore_anchor = None;
         self.reveal = None;
     }
 
@@ -272,14 +447,22 @@ impl Transcript {
     }
 
     pub(super) fn hint(&self) -> Option<&'static str> {
-        if self.selection.is_some() {
-            Some("  Ctrl+Y Copy · Esc Clear")
+        if self.no_process {
+            Some(tr("  No process to expand", "  当前没有可展开的过程"))
+        } else if self.selection.is_some() {
+            Some(tr("  Ctrl+Y Copy · Esc Clear", "  Ctrl+Y 复制 · Esc 清除"))
         } else if self.unread {
-            Some("  ↓ New messages · End to return")
+            Some(tr(
+                "  ↓ New messages · End to return",
+                "  ↓ 下方有新内容 · End 回到最新",
+            ))
         } else if self.focused {
-            Some("  ↑↓ Navigate · Enter Expand · Esc Back · End Latest")
+            Some(tr(
+                "  ↑↓ Navigate · Enter Expand · Esc Back · End Latest",
+                "  ↑↓ 选择 · Enter 展开 · Esc 返回 · End 最新",
+            ))
         } else if self.pinned {
-            Some("  ↓ Latest · End to return")
+            Some(tr("  ↓ Latest · End to return", "  ↓ End 回到最新"))
         } else {
             None
         }
@@ -305,12 +488,15 @@ impl Transcript {
         w: usize,
         height: usize,
     ) -> Vec<Line<'static>> {
-        let old_anchor = self.layout.lines.get(self.top).map(|l| (l.part, l.offset));
+        let old_anchor = self.restore_anchor.take().or_else(|| self.anchor());
         let resized = self.layout.width != w;
         let reflow = resized || self.layout.ends.len() < rows.len();
         if resized {
             self.selection = None;
             self.press = None;
+        }
+        if !self.pinned && self.press.is_none() {
+            self.layout.held = None;
         }
         self.layout.sync(rows, preview, w, &self.expanded);
         self.height = height;
@@ -350,6 +536,21 @@ impl Transcript {
                 }
             }
         }
+        if !self.pinned && self.selection.is_none() && self.press.is_none() {
+            self.layout.held = None;
+            for (i, row) in rows.iter().enumerate().rev() {
+                match row {
+                    Row::Group(g) => {
+                        if let Some(from) = g.live_from {
+                            self.layout.held = Some((i, from));
+                        }
+                        break;
+                    }
+                    Row::UserMessage(_) | Row::Report(_) => break,
+                    _ => (),
+                }
+            }
+        }
         let mut out = vec![Line::default(); self.pad];
         for (index, l) in self
             .layout
@@ -365,7 +566,7 @@ impl Transcript {
             }
             if let Some((a, b)) = self.selection {
                 if index >= a.line && index <= b.line {
-                    highlight(&mut line, columns(index, a, b), &THEME);
+                    highlight(&mut line, columns(index, a, b), theme());
                 }
             }
             out.push(line);
@@ -423,6 +624,9 @@ impl Transcript {
     }
 
     fn toggle(&mut self, target: Target) {
+        if let Target::Call(row, _) = target {
+            self.expanded.insert(Target::Group(row));
+        }
         self.pinned = true;
         self.selected = Some(target);
         self.selection = None;
@@ -524,7 +728,7 @@ impl Transcript {
             }
             KeyCode::Left => self.back(),
             KeyCode::Char(_) => {
-                self.bottom();
+                self.edit();
                 return false;
             }
             _ => (),
@@ -548,7 +752,11 @@ impl Transcript {
                 self.press = None;
                 self.selection = None;
                 if y >= self.height {
-                    self.bottom();
+                    if self.hint_row == Some(y) && (self.pinned || self.unread) {
+                        self.bottom()
+                    } else {
+                        self.edit()
+                    }
                     return;
                 }
             }
@@ -624,12 +832,12 @@ fn columns(i: usize, a: Point, b: Point) -> std::ops::Range<usize> {
 fn focus_arrow(line: &mut Line<'static>) {
     for (index, span) in line.spans.iter().enumerate() {
         let text = span.content.trim_start();
-        if let Some(rest) = text.strip_prefix(['▸', '▾', '▴']) {
+        if let Some(rest) = text.strip_prefix(['▸', '▾', '▴', '└']) {
             let arrow = &text[..text.len() - rest.len()];
             let pad = " ".repeat(span.content.len() - text.len());
             let focused = [
                 Span::styled(pad, span.style),
-                Span::styled(arrow.to_owned(), THEME.focus),
+                Span::styled(arrow.to_owned(), theme().focus),
                 Span::styled(rest.to_owned(), span.style),
             ];
             line.spans.splice(index..=index, focused);
@@ -695,7 +903,7 @@ mod tests {
 
     #[test]
     fn focusing_a_disclosure_only_underlines_the_arrow() {
-        let mut row = Line::styled("  ▸ Read 精卫.md", THEME.secondary);
+        let mut row = Line::styled("  ▸ Read 精卫.md", theme().secondary);
         focus_arrow(&mut row);
         let underline: String = row
             .spans

@@ -15,7 +15,12 @@ pub(crate) fn schemas() -> Vec<Value> {
     let position = |desc: &str| json!({"type":"integer","minimum":1,"description":desc});
     let search_offset =
         position("First result to return (1-based). Copy from the continuation hint.");
-    let tool = |name: &str, desc: &str, props: Value, required: &[&str]| json!({"name":name,"description":desc,"input_schema":{"type":"object","properties":props,"required":required,"additionalProperties":false}});
+    let tool = |name: &str, desc: &str, mut props: Value, required: &[&str]| {
+        props["description"] = json!({"type":"string","description":"Briefly state the purpose of this operation in the user's language. Do not repeat arguments, expose secrets or claim success."});
+        // Ask models for a caption, but legacy clients may still omit it.
+        let required: Vec<_> = required.iter().copied().chain(["description"]).collect();
+        json!({"name":name,"description":desc,"input_schema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})
+    };
     vec![
         tool("Glob","Find files by glob relative to path (default .), e.g. **/*.rs. Returns workspace-relative paths in stable order.",
              json!({"pattern":string,"path":string,"offset":search_offset}),&["pattern"]),
@@ -91,6 +96,31 @@ mod tests {
     fn call(ws: &mut Workspace, name: &str, input: Value) -> Result<String> {
         ws.call(name, &input, &CancelToken::new()).map(|v| v.0)
     }
+    #[test]
+    fn descriptions_are_requested_but_do_not_change_execution() {
+        for tool in schemas() {
+            let schema = &tool["input_schema"];
+            assert_eq!(schema["properties"]["description"]["type"], "string");
+            assert!(schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| k == "description"));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a"), "body").unwrap();
+        let mut ws = Workspace::new(dir.path()).unwrap();
+        assert_eq!(
+            call(&mut ws, "Read", json!({"path":"a"})).unwrap(),
+            call(
+                &mut ws,
+                "Read",
+                json!({"path":"a","description":"检查配置"})
+            )
+            .unwrap()
+        );
+    }
+
     #[test]
     fn four_names_and_no_aliases() {
         let dir = tempfile::tempdir().unwrap();

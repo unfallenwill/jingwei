@@ -5,18 +5,18 @@ mod markdown;
 mod model;
 mod terminal;
 mod theme;
-mod trace;
 mod update;
 mod view;
 
 use crate::app::{AppConfig, Conversation};
 use crate::ui::{ChannelSink, Msg, Sev};
 use input::{detect_completion, set_completion};
-use model::{App, CompletionItem, CompletionKind, Mode};
+use model::{App, CompletionItem, CompletionKind};
 use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 use terminal::Screen;
+use theme::tr;
 use tokio::sync::Mutex as AsyncMutex;
 use update::{update as step, Action, Ev};
 
@@ -42,7 +42,7 @@ impl RunHandle {
         if let Err(e) = self.job.await {
             sink.show(Msg::Note {
                 sev: Sev::Err,
-                text: format!(" agent task panicked: {e} "),
+                text: format!("{} · {e}", tr("agent task panicked", "任务异常终止")),
             });
         }
     }
@@ -54,7 +54,7 @@ pub async fn run(cfg: Arc<AppConfig>, mut conversation: Conversation) -> crate::
     let mut app = App::new();
     let filter_preview = cfg.preview_filter();
     app.rows.push(model::Row::Line(format!(
-        "jingwei {}  ·  {}",
+        "◆ jingwei {}  ·  {}",
         env!("CARGO_PKG_VERSION"),
         cfg.root.display()
     )));
@@ -67,7 +67,13 @@ pub async fn run(cfg: Arc<AppConfig>, mut conversation: Conversation) -> crate::
                 save = false;
                 app.rows.push(model::Row::Note(
                     Sev::Warn,
-                    format!("History unavailable, leaving it unchanged: {e}"),
+                    format!(
+                        "{} · {e}",
+                        tr(
+                            "History unavailable, leaving it unchanged",
+                            "无法读取输入历史，已保留原文件"
+                        )
+                    ),
                 ));
             }
         }
@@ -84,16 +90,24 @@ pub async fn run(cfg: Arc<AppConfig>, mut conversation: Conversation) -> crate::
     // ticks still bills the time it actually took
     let mut clock = Instant::now();
 
-    let mut trace_dirty = true;
+    // Input and resize bypass the frame budget. Coalesce only background bursts.
+    let mut dirty = true;
+    let mut immediate = true;
+    let mut next_frame = tokio::time::Instant::now();
     let outcome = loop {
         if app.quit {
             break Ok(());
         }
-        if let Err(e) = screen.draw(&mut app, trace_dirty) {
-            break Err(e.into());
+        if dirty && (immediate || tokio::time::Instant::now() >= next_frame) {
+            if let Err(e) = screen.draw(&mut app) {
+                break Err(e.into());
+            }
+            dirty = false;
+            immediate = false;
+            next_frame = tokio::time::Instant::now() + std::time::Duration::from_micros(33_334);
         }
-        trace_dirty = false;
         tokio::select! {
+            _ = tokio::time::sleep_until(next_frame), if dirty => {}
             maybe = events.recv() => {
                 use crossterm::event::Event;
                 let event = match maybe {
@@ -101,23 +115,24 @@ pub async fn run(cfg: Arc<AppConfig>, mut conversation: Conversation) -> crate::
                     Some(Event::Mouse(m)) if m.kind == crossterm::event::MouseEventKind::Moved => continue,
                     Some(Event::Mouse(m)) => Ev::Mouse(m),
                     Some(Event::Paste(p)) => Ev::Paste(p),
-                    Some(Event::Resize(..)) => { trace_dirty = true; continue; }
+                    Some(Event::Resize(..)) => {dirty = true; immediate = true; continue;},
                     Some(_) => continue,
                     None => break Ok(()),
                 };
+                dirty = true;
+                immediate = true;
                 let was_working = app.working();
                 let action = edit(&mut app, event, &cfg);
                 handle(action, &cfg, &session, &mut run, &sink, &mut app);
-                trace_dirty = app.mode == Mode::Trace;
                 if !was_working && app.working() {
                     clock = Instant::now();
                     tick.reset();
                 }
             }
             Some(first) = rx.recv() => {
+                dirty = true;
                 // Batch bursts without starving input. Never reorder records.
                 for m in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())).take(64) {
-                    trace_dirty |= matches!(m, Msg::Event(crate::app::Event::Record(_)));
                     if matches!(m, Msg::TaskEnd(_)) {
                         if let Some(a) = run.take() { a.reap(&sink).await; }
                     }
@@ -128,6 +143,7 @@ pub async fn run(cfg: Arc<AppConfig>, mut conversation: Conversation) -> crate::
                 }
             }
             _ = tick.tick(), if app.working() => {
+                dirty = true;
                 let now = Instant::now();
                 step(&mut app, Ev::Tick(now - clock));
                 clock = now;
@@ -156,8 +172,25 @@ fn set_model(app: &mut App, session: &mut Conversation) {
         context_limit: session.context_size(),
     };
     conversation::restore(app, session.header(), std::mem::take(&mut session.history));
-    if let Some(warning) = session.notice() {
-        app.rows.push(model::Row::Note(Sev::Warn, warning))
+    if session.in_memory() {
+        app.rows.push(model::Row::Summary(
+            tr("Session in memory", "会话仅保存在内存中").into(),
+        ));
+    }
+    if session.warning {
+        app.rows.push(model::Row::Note(
+            Sev::Warn,
+            tr(
+                "Interrupted session, verify unfinished edits",
+                "会话曾中断，请检查未确认的修改",
+            )
+            .into(),
+        ));
+    }
+    if session.instructions_changed() {
+        app.rows.push(model::Row::Summary(
+            tr("Instructions changed", "指令已更新").into(),
+        ));
     }
 }
 
@@ -178,7 +211,7 @@ fn handle(
             ) {
                 sink.show(Msg::Note {
                     sev: Sev::Warn,
-                    text: format!("Copy failed: {e}"),
+                    text: format!("{} · {e}", tr("Copy failed", "复制失败")),
                 });
             }
             return;
@@ -191,14 +224,47 @@ fn handle(
         }
         Action::None => return,
     };
-    const HELP: &str = concat!(
-        "/model [provider/model] · /effort [level|default] · ",
-        "changes start a new session · PgUp/PgDn Scroll · Enter Expand · End Latest · Ctrl+Y Copy selection · Ctrl+O Trace · /help · /quit"
-    );
     if let Some(rest) = line.strip_prefix('/') {
+        input::accepted(app, line.clone());
+        let help = tr(
+            concat!(
+                "/model [provider/model] · /effort [level|default] (new session)\n",
+                "/theme auto|ink|paper|terminal · /language auto|zh-CN|en · /quit\n",
+                "PgUp/PgDn Scroll · End Latest · Ctrl+O Toggle tools · Ctrl+Y Copy\n",
+                "Enter Send or queue · Ctrl+J Newline · Ctrl+_ Undo · Ctrl+C Stop"
+            ),
+            concat!(
+                "/model 模型 · /effort 推理强度（更改会开启新会话）\n",
+                "/theme auto|ink|paper|terminal · /language auto|zh-CN|en · /quit 退出\n",
+                "PgUp/PgDn 翻页 · End 最新 · Ctrl+O 展开过程 · Ctrl+Y 复制\n",
+                "Enter 发送或排队 · Ctrl+J 换行 · Ctrl+_ 撤销 · Ctrl+C 停止"
+            ),
+        );
         let mut words = rest.split_whitespace();
         match words.next() {
-            Some("help") => sink.show(Msg::Banner(HELP.into())),
+            Some("help") => sink.show(Msg::Banner(help.into())),
+            Some(cmd @ ("theme" | "language")) => {
+                let arg = words.next().unwrap_or("");
+                let valid = words.next().is_none()
+                    && if cmd == "theme" {
+                        theme::palette(arg)
+                    } else {
+                        theme::language(arg)
+                    };
+                if valid {
+                    app.messages.restyle();
+                    sink.show(Msg::Banner(format!("/{cmd} · {arg}")));
+                } else {
+                    sink.show(Msg::Banner(
+                        if cmd == "theme" {
+                            "/theme auto|ink|paper|terminal"
+                        } else {
+                            "/language auto|zh-CN|en"
+                        }
+                        .into(),
+                    ));
+                }
+            }
             Some("quit") => app.quit = true,
             Some(cmd @ ("model" | "effort")) => {
                 let mut current = session.try_lock().expect("idle session");
@@ -207,7 +273,7 @@ fn handle(
                 if words.next().is_some() {
                     sink.show(Msg::Note {
                         sev: Sev::Err,
-                        text: "expected one argument".into(),
+                        text: tr("expected one argument", "需要一个参数").into(),
                     });
                     return;
                 }
@@ -235,7 +301,8 @@ fn handle(
                 match cfg.switch(&mut current, model, effort) {
                     Ok(true) => {
                         app.rows.push(model::Row::Summary(format!(
-                            "New session · {}",
+                            "{} · {}",
+                            tr("New session", "新会话"),
                             current.label()
                         )));
                         set_model(app, &mut current)
@@ -249,18 +316,24 @@ fn handle(
             }
             _ => sink.show(Msg::Note {
                 sev: Sev::Warn,
-                text: "Unknown command. Try /help".into(),
+                text: tr("Unknown command. Try /help", "未知命令，请输入 /help").into(),
             }),
         }
         return;
     }
     let mut preview = line.clone();
     cfg.redact_inputs(std::slice::from_mut(&mut preview));
+    let original = line.clone();
     if let Some(active) = run {
         if active.scope.is_cancelled() || active.input.send(line).is_err() {
+            app.messages.notify();
             app.rows.push(model::Row::Note(
                 Sev::Warn,
-                "Message not delivered · task ending · ↑ to recall".into(),
+                tr(
+                    "Message not delivered · task ending · draft kept",
+                    "消息未送达 · 任务正在结束 · 草稿已保留",
+                )
+                .into(),
             ));
             return;
         }
@@ -268,6 +341,7 @@ fn handle(
         step(app, Ev::Msg(Msg::TaskBegin));
         *run = Some(start_run(line, session, sink));
     }
+    input::accepted(app, original);
     // Update before the event loop can process a UserMessage or TaskEnd.
     app.status.task.as_mut().unwrap().queued.push_back(preview);
 }
@@ -309,8 +383,7 @@ fn edit(app: &mut App, event: Ev, cfg: &AppConfig) -> Action {
         .starts_with('/')
         .then(|| app.input.text.clone());
     let action = step(app, event);
-    if app.mode != Mode::Conversation
-        || app.messages.is_focused()
+    if app.messages.is_focused()
         || app.working()
         || app.input.caret() != app.input.text.len()
         || app.input.text.contains('\n')
@@ -328,24 +401,35 @@ fn refresh_completion(app: &mut App, cfg: &AppConfig) {
         return;
     };
     let candidates = match kind {
-        CompletionKind::Command => ["quit", "help", "model", "effort"]
+        CompletionKind::Command => ["quit", "help", "model", "effort", "theme", "language"]
             .into_iter()
             .filter(|s| s.starts_with(&prefix))
             .map(|s| CompletionItem {
                 insert: s.into(),
                 label: format!("/{s}"),
                 description: match s {
-                    "model" => "switch model",
-                    "effort" => "change effort (new session)",
-                    "help" => "show help",
-                    _ => "leave session",
+                    "theme" => tr("change theme", "切换主题"),
+                    "language" => tr("change language", "切换语言"),
+                    "model" => tr("switch model (new session)", "切换模型（新会话）"),
+                    "effort" => tr("change effort (new session)", "调整推理强度（新会话）"),
+                    "help" => tr("show help", "查看帮助"),
+                    _ => tr("leave session", "退出精卫"),
                 }
                 .into(),
-                trailing_space: matches!(s, "model" | "effort"),
+                trailing_space: matches!(s, "model" | "effort" | "language" | "theme"),
             })
             .collect(),
-        CompletionKind::ModelArg | CompletionKind::EffortArg => {
-            let items: Vec<String> = if kind == CompletionKind::ModelArg {
+        CompletionKind::ModelArg
+        | CompletionKind::EffortArg
+        | CompletionKind::ThemeArg
+        | CompletionKind::LanguageArg => {
+            let items: Vec<String> = if kind == CompletionKind::ThemeArg {
+                ["auto", "ink", "paper", "terminal"]
+                    .map(String::from)
+                    .to_vec()
+            } else if kind == CompletionKind::LanguageArg {
+                ["auto", "zh-CN", "en"].map(String::from).to_vec()
+            } else if kind == CompletionKind::ModelArg {
                 cfg.models().collect()
             } else {
                 cfg.levels(&app.info.model)
@@ -454,8 +538,9 @@ mod tests {
             .rows
             .iter()
             .any(|r| matches!(r, model::Row::Note(Sev::Warn, t) if t.contains("not delivered"))));
-        edit(&mut app, Ev::Key(KeyEvent::from(KeyCode::Up)), &cfg);
         assert_eq!(app.input.text, "too late");
+        assert_eq!(app.input.cursor, 8);
+        assert!(app.input.history.is_empty());
         assert!(rx.try_recv().is_err());
     }
 

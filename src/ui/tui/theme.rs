@@ -11,52 +11,83 @@ pub(super) const MENU_ROWS: usize = 6;
 pub(super) const QUOTE: &str = "│ ";
 pub(super) const BULLET: &str = "• ";
 
-pub(super) static THEME: LazyLock<Theme> = LazyLock::new(|| {
-    let color = std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal();
-    let light =
-        std::env::var("COLORFGBG").is_ok_and(|v| matches!(v.rsplit(';').next(), Some("7" | "15")));
-    Theme::new(color, light)
-});
-
-// Keep the source palette's ANSI slot names. Dracula's blue is lavender,
-// and its purple is pink. The foreground matches white. The native cursor
-// remains under the terminal's control.
-struct Palette {
-    black: Color,
-    red: Color,
-    green: Color,
-    yellow: Color,
-    blue: Color,
-    purple: Color,
-    cyan: Color,
-    white: Color,
+// The terminal event loop runs on a single thread. No preference is persisted.
+thread_local! {
+    static CURRENT: std::cell::Cell<&'static Theme> = std::cell::Cell::new(resolve("auto"));
+    static CHINESE: std::cell::Cell<bool> = std::cell::Cell::new(system_chinese());
 }
 
-const DRACULA: Palette = Palette {
-    black: Color::from_u32(0x21222C),
-    red: Color::from_u32(0xFF5555),
-    green: Color::from_u32(0x50FA7B),
-    yellow: Color::from_u32(0xF1FA8C),
-    blue: Color::from_u32(0xBD93F9),
-    purple: Color::from_u32(0xFF79C6),
-    cyan: Color::from_u32(0x8BE9FD),
-    white: Color::from_u32(0xF8F8F2),
-};
-const BRIGHT: Palette = Palette {
-    black: Color::from_u32(0x6272A4),
-    red: Color::from_u32(0xFF6E6E),
-    green: Color::from_u32(0x69FF94),
-    yellow: Color::from_u32(0xFFFFA5),
-    blue: Color::from_u32(0xD6ACFF),
-    purple: Color::from_u32(0xFF92DF),
-    cyan: Color::from_u32(0xA4FFFF),
-    white: Color::from_u32(0xFFFFFF),
-};
-const BACKGROUND: Color = Color::from_u32(0x282A36);
-const SELECTION: Color = Color::from_u32(0x44475A);
-// Bright black is reserved for rules. Even small, quiet text needs contrast.
-const SECONDARY: Color = Color::from_u32(0xB6BBCE);
-const MUTED: Color = Color::from_u32(0x929AB8);
+fn system_chinese() -> bool {
+    !cfg!(test)
+        && ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok().filter(|s| !s.is_empty()))
+            .is_some_and(|s| {
+                s.split(['_', '-', '.'])
+                    .next()
+                    .unwrap_or("")
+                    .eq_ignore_ascii_case("zh")
+            })
+}
+
+pub(super) fn tr<'a>(en: &'a str, zh: &'a str) -> &'a str {
+    if CHINESE.get() {
+        zh
+    } else {
+        en
+    }
+}
+pub(super) fn language(value: &str) -> bool {
+    CHINESE.set(match value {
+        "auto" => system_chinese(),
+        "zh-CN" => true,
+        "en" => false,
+        _ => return false,
+    });
+    true
+}
+pub(super) fn palette(value: &str) -> bool {
+    if !matches!(value, "auto" | "ink" | "paper" | "terminal") {
+        return false;
+    }
+    CURRENT.set(resolve(value));
+    true
+}
+
+fn resolve(value: &str) -> &'static Theme {
+    static INK: LazyLock<Theme> = LazyLock::new(|| Theme::new(true, false));
+    static PAPER: LazyLock<Theme> = LazyLock::new(|| Theme::new(true, true));
+    static PLAIN: LazyLock<Theme> = LazyLock::new(|| Theme::new(false, false));
+    static NATIVE: LazyLock<Theme> = LazyLock::new(|| {
+        let mut t = Theme::new(false, false);
+        t.active = t.active.fg(Color::Cyan);
+        t.accent = t.active;
+        t.prompt = t.strong.fg(Color::Cyan);
+        t.focus = t.prompt.add_modifier(Modifier::UNDERLINED);
+        t.warning = t.strong.fg(Color::Yellow);
+        t.error = t.strong.fg(Color::Red);
+        t.added = t.text.fg(Color::Green);
+        t.removed = t.text.fg(Color::Red);
+        t
+    });
+    if std::env::var_os("NO_COLOR").is_some() || !std::io::stdout().is_terminal() {
+        return &PLAIN;
+    }
+    match value {
+        "terminal" => &NATIVE,
+        "paper" => &PAPER,
+        "auto"
+            if std::env::var("COLORFGBG")
+                .is_ok_and(|v| matches!(v.rsplit(';').next(), Some("7" | "15"))) =>
+        {
+            &PAPER
+        }
+        _ => &INK,
+    }
+}
+pub(super) fn theme() -> &'static Theme {
+    CURRENT.get()
+}
 
 pub(super) struct Theme {
     pub canvas: Style,
@@ -70,9 +101,6 @@ pub(super) struct Theme {
     pub prompt: Style,
     pub code_block: Style,
     pub code: Style,
-    pub read: Style,
-    pub search: Style,
-    pub edit: Style,
     pub added: Style,
     pub removed: Style,
     pub accent: Style,
@@ -87,78 +115,52 @@ pub(super) struct Theme {
 impl Theme {
     pub(super) fn new(color: bool, light: bool) -> Self {
         let base = Style::default();
-        let dark = color && !light;
-        let text = if dark { base.fg(DRACULA.white) } else { base };
-        let strong = if dark { base.fg(BRIGHT.white) } else { base }.add_modifier(Modifier::BOLD);
-        let tint = |ink, pale| {
+        let ink = |dark, day| Color::from_u32(if light { day } else { dark });
+        let tint = |dark, day| if color { base.fg(ink(dark, day)) } else { base };
+        let quiet = |dark, day| {
             if color {
-                base.fg(if light { Color::from_u32(pale) } else { ink })
-            } else {
-                base
-            }
-        };
-        let quiet = |ink, pale| {
-            if color {
-                tint(ink, pale)
+                tint(dark, day)
             } else {
                 base.add_modifier(Modifier::DIM)
             }
         };
-        let surface = |ink, pale| {
-            if dark {
-                text.bg(ink)
-            } else if color {
-                base.fg(Color::from_u32(0x101522)).bg(Color::from_u32(pale))
-            } else {
-                base
-            }
-        };
-        let input = surface(SELECTION, 0xEAF2FF);
-        let prompt = tint(BRIGHT.blue, 0x1A549E).add_modifier(Modifier::BOLD);
-        let active = tint(DRACULA.yellow, 0x82500A);
-        let selection = if dark {
-            text.bg(SELECTION)
+        let text = tint(0xD5DADC, 0x30383B);
+        let strong = tint(0xEFF3F4, 0x192326).add_modifier(Modifier::BOLD);
+        let surface = |dark, day| if color { text.bg(ink(dark, day)) } else { base };
+        let canvas = surface(0x15191C, 0xF8F7F3);
+        let input = surface(0x22292D, 0xECEDE9);
+        let accent = tint(0x67C4BE, 0x087B75);
+        let prompt = accent.add_modifier(Modifier::BOLD);
+        let selection = if color {
+            input
         } else {
             base.add_modifier(Modifier::REVERSED)
         };
         Self {
-            canvas: if dark { text.bg(BACKGROUND) } else { base },
             text,
             strong,
-            secondary: quiet(SECONDARY, 0x546074),
-            muted: quiet(MUTED, 0x657082),
-            divider: quiet(BRIGHT.black, 0x657082),
-            user: if color { input } else { strong },
+            canvas,
             input,
+            accent,
             prompt,
-            code_block: surface(DRACULA.black, 0xF1F3F6),
-            code: tint(DRACULA.cyan, 0x1A549E),
-            read: tint(DRACULA.cyan, 0x086F66),
-            search: tint(DRACULA.blue, 0x6D43A5),
-            edit: tint(DRACULA.purple, 0xA22B71),
-            added: tint(DRACULA.green, 0x116838),
-            removed: tint(DRACULA.red, 0xB32A37),
-            accent: tint(DRACULA.blue, 0x1A549E),
-            focus: prompt.add_modifier(Modifier::UNDERLINED),
-            active,
-            warning: active.add_modifier(Modifier::BOLD),
-            error: tint(BRIGHT.red, 0xB32A37).add_modifier(Modifier::BOLD),
             selection,
-            // The message already uses the regular selection background.
-            user_selection: if dark {
-                base.fg(BACKGROUND).bg(BRIGHT.blue)
+            secondary: quiet(0xA4ADB2, 0x566368),
+            muted: quiet(0x879399, 0x667479),
+            divider: quiet(0x41535A, 0xACB9BD),
+            user: if color { input } else { strong },
+            code_block: surface(0x101518, 0xE9F1F2),
+            code: tint(0x93BDCF, 0x346B85),
+            added: tint(0x91C49B, 0x34734A),
+            removed: tint(0xE98270, 0xB44232),
+            focus: prompt.add_modifier(Modifier::UNDERLINED),
+            active: accent,
+            warning: tint(0xDDB878, 0x896019).add_modifier(Modifier::BOLD),
+            error: tint(0xE98270, 0xB44232).add_modifier(Modifier::BOLD),
+            user_selection: if color {
+                base.fg(canvas.bg.unwrap()).bg(accent.fg.unwrap())
             } else {
                 selection
             },
-        }
-    }
-
-    pub(super) fn tool(&self, name: &str) -> Style {
-        match name {
-            "Read" => self.read,
-            "Grep" | "Glob" => self.search,
-            "Edit" => self.edit,
-            _ => self.secondary,
         }
     }
 }
@@ -166,48 +168,8 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn dracula_roles_use_the_requested_swatches() {
-        let t = Theme::new(true, false);
-        for (style, rgb) in [
-            (t.text, 0xF8F8F2),
-            (t.strong, 0xFFFFFF),
-            (t.secondary, 0xB6BBCE),
-            (t.muted, 0x929AB8),
-            (t.divider, 0x6272A4),
-            (t.code, 0x8BE9FD),
-            (t.tool("Read"), 0x8BE9FD),
-            (t.tool("Grep"), 0xBD93F9),
-            (t.tool("Glob"), 0xBD93F9),
-            (t.tool("Edit"), 0xFF79C6),
-            (t.added, 0x50FA7B),
-            (t.removed, 0xFF5555),
-            (t.error, 0xFF6E6E),
-            (t.active, 0xF1FA8C),
-            (t.warning, 0xF1FA8C),
-            (t.focus, 0xD6ACFF),
-            (t.prompt, 0xD6ACFF),
-        ] {
-            assert_eq!(style.fg, Some(Color::from_u32(rgb)));
-            assert!(style.bg.is_none());
-        }
-        for (style, rgb) in [
-            (t.canvas, 0x282A36),
-            (t.user, 0x44475A),
-            (t.input, 0x44475A),
-            (t.code_block, 0x21222C),
-            (t.selection, 0x44475A),
-            (t.user_selection, 0xD6ACFF),
-        ] {
-            assert_eq!(style.bg, Some(Color::from_u32(rgb)));
-        }
-        assert_eq!(t.user_selection.fg, t.canvas.bg);
-        assert!(t.focus.add_modifier.contains(Modifier::UNDERLINED));
-    }
-
-    #[test]
-    fn text_contrast_is_at_least_four_and_a_half_on_dracula_surfaces() {
+    fn text_contrast_is_at_least_four_and_a_half_on_ink_surfaces() {
         fn luminance(color: Color) -> f64 {
             let Color::Rgb(r, g, b) = color else {
                 panic!("expected an RGB color")
@@ -233,9 +195,6 @@ mod tests {
             t.input.patch(t.prompt),
             t.code_block,
             t.code,
-            t.read,
-            t.search,
-            t.edit,
             t.added,
             t.removed,
             t.accent,
@@ -256,11 +215,11 @@ mod tests {
     }
 
     #[test]
-    fn only_dark_color_mode_replaces_the_terminal_background() {
+    fn color_mode_replaces_the_terminal_background() {
         for light in [false, true] {
             for color in [false, true] {
                 let t = Theme::new(color, light);
-                assert_eq!(t.canvas.bg.is_some(), color && !light);
+                assert_eq!(t.canvas.bg.is_some(), color);
                 assert!(t.strong.add_modifier.contains(Modifier::BOLD));
                 for s in [t.user, t.input, t.code_block] {
                     assert_eq!(s.bg.is_some(), color);
@@ -270,7 +229,6 @@ mod tests {
                     assert_eq!(t.user.bg, t.input.bg);
                     assert_ne!(t.code_block.bg, t.input.bg);
                     assert_ne!(t.added, t.removed);
-                    assert_ne!(t.code, t.edit);
                     assert_ne!(t.secondary, t.muted);
                     assert!(!t.user.add_modifier.contains(Modifier::BOLD));
                 } else {
@@ -282,9 +240,6 @@ mod tests {
                         t.muted,
                         t.divider,
                         t.code,
-                        t.read,
-                        t.search,
-                        t.edit,
                         t.added,
                         t.removed,
                         t.accent,

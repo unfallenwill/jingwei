@@ -556,6 +556,7 @@ fn tui_keeps_status_at_bottom_and_submits_only_explicit_commands() {
     };
     let mut cmd = f.cmd();
     cmd.arg("--no-session")
+        .env("LC_ALL", "C")
         .env("NO_COLOR", "1")
         .stdin(slave.try_clone().unwrap())
         .stdout(slave.try_clone().unwrap())
@@ -617,8 +618,8 @@ fn tui_keeps_status_at_bottom_and_submits_only_explicit_commands() {
     size.ws_row = 30;
     assert_eq!(unsafe { libc::ioctl(master, libc::TIOCSWINSZ, &size) }, 0);
     until(b"", "jingwei");
-    until(b"\x0f", "Trace");
-    until(b"\x0f", "\x1b[28;3H");
+    until(b"\x1b[200~/language zh-CN\x1b[201~\r", "Enter 发");
+    until(b"\x1b[200~/language en\x1b[201~\r", "Send");
     until(b"check\r", "Waiting");
     started.recv_timeout(Duration::from_secs(4)).unwrap();
     // A differential redraw may skip the unchanged space after "queued"
@@ -626,7 +627,10 @@ fn tui_keeps_status_at_bottom_and_submits_only_explicit_commands() {
     let queued = until(b"\x1b[200~say test-secret\x1b[201~\r", "say [redacted]");
     assert!(queued.contains("queued"));
     release.send(()).unwrap();
-    until(b"", "done");
+    until(b"", "Worked for");
+    let expanded = until(b"\x0f", "initial answer");
+    assert!(!expanded.contains("Trace"));
+    until(b"\x0f", "\x1b[28;3H");
     let restored = until(b"\x04", "\x1b[?1049l");
     for mode in ["1006", "2004"] {
         assert!(restored.contains(&format!("\x1b[?{mode}l")));

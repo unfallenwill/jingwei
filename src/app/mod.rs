@@ -126,18 +126,11 @@ impl Conversation {
             .map(|s| s.header.clone())
             .unwrap_or_else(|| jingwei::session::parameters(self.agent.config(), &self.secrets))
     }
-    pub fn notice(&self) -> Option<String> {
-        let mut notes = vec![];
-        if self.session.is_none() {
-            notes.push("Session in memory")
-        }
-        if self.warning {
-            notes.push("Interrupted session, verify unfinished edits")
-        }
-        if self.session.as_ref().is_some_and(|s| s.prompt_changed) {
-            notes.push("Instructions changed")
-        }
-        (!notes.is_empty()).then(|| notes.join(" · "))
+    pub fn in_memory(&self) -> bool {
+        self.session.is_none()
+    }
+    pub fn instructions_changed(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.prompt_changed)
     }
     pub fn banner(&self) -> String {
         let id = self
@@ -150,7 +143,7 @@ impl Conversation {
         } else {
             ""
         };
-        let prompt = if self.session.as_ref().is_some_and(|s| s.prompt_changed) {
+        let prompt = if self.instructions_changed() {
             " · instructions changed"
         } else {
             ""

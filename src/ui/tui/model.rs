@@ -11,13 +11,7 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 /// deltas each tick carries (see [`crate::ui::tui::update::Ev::Tick`]). Keeping
 /// time *in the state* (not read from the wall clock at render time) is
 /// what makes views deterministic and testable.
-pub const TICK: Duration = Duration::from_millis(120);
-
-#[derive(PartialEq, Eq, Clone, Copy, Debug)]
-pub enum Mode {
-    Conversation,
-    Trace,
-}
+pub const TICK: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub enum Row {
@@ -35,7 +29,10 @@ pub enum Row {
 /// switching sessions, where tool IDs and run numbers can be reused.
 #[derive(Clone, Debug)]
 pub struct Group {
-    pub intent: Option<Arc<Entry>>,
+    // The first group row is unique across session switches and follow-ups.
+    pub task: usize,
+    pub live_from: Option<usize>,
+    pub intermediate: Option<Arc<Entry>>,
     pub calls: Vec<Call>,
 }
 
@@ -96,7 +93,8 @@ pub struct Input {
     pub cursor: usize,
     pub history: Vec<String>,
     /// The in-progress draft parked while walking history.
-    pub draft: Option<String>,
+    pub draft: Option<(String, usize)>,
+    pub undo: VecDeque<super::input::Undo>,
     pub hist_pos: usize,
 }
 
@@ -145,10 +143,20 @@ pub struct Info {
 }
 
 #[derive(Clone, Debug)]
+pub enum Phase {
+    Waiting,
+    Thinking,
+    Responding,
+    Tool(String),
+    Retrying { attempt: u32, limit: u32 },
+    Finishing,
+}
+
+#[derive(Clone, Debug)]
 pub struct Task {
     pub recorded_end: bool,
     pub elapsed: Duration,
-    pub phase: String,
+    pub phase: Phase,
     pub preview: String,
     /// Redacted previews awaiting UserMessage records, including the first.
     pub queued: VecDeque<String>,
@@ -156,10 +164,8 @@ pub struct Task {
 
 #[derive(Clone, Debug)]
 pub struct App {
-    pub mode: Mode,
     pub rows: Vec<Row>,
     pub trace: jingwei::trace::Trace,
-    pub navigation: super::trace::Navigation,
     pub messages: super::view::Transcript,
     pub summary: super::conversation::Summary,
     pub input: Input,
@@ -193,6 +199,8 @@ pub enum CompletionKind {
     /// `/model <something>` — a model key from settings.json.
     ModelArg,
     EffortArg,
+    ThemeArg,
+    LanguageArg,
 }
 
 /// The slash-command menu: which completions are on offer, what was
@@ -230,10 +238,8 @@ impl Completion {
 impl App {
     pub fn new() -> Self {
         Self {
-            mode: Mode::Conversation,
             rows: vec![],
             trace: Default::default(),
-            navigation: Default::default(),
             messages: Default::default(),
             summary: Default::default(),
             input: Input::default(),
@@ -284,7 +290,6 @@ mod tests {
     #[test]
     fn a_default_app_is_a_fresh_app() {
         let a: App = App::default();
-        assert_eq!(a.mode, Mode::Conversation);
         assert!(a.rows.is_empty(), "no rows yet: {:?}", a.rows);
         assert!(a.completion.is_none(), "no menu yet");
         assert!(!a.quit, "not quitting yet");

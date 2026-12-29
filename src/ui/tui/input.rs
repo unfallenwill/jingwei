@@ -23,10 +23,11 @@ pub(super) fn detect_completion(text: &str) -> Option<(CompletionKind, String)> 
     let cmd = tokens[0];
     let rest = tokens.len() - 1;
 
-    let argument = if cmd == "effort" {
-        CompletionKind::EffortArg
-    } else {
-        CompletionKind::ModelArg
+    let argument = match cmd {
+        "theme" => CompletionKind::ThemeArg,
+        "language" => CompletionKind::LanguageArg,
+        "effort" => CompletionKind::EffortArg,
+        _ => CompletionKind::ModelArg,
     };
     match cmd {
         // Commands that take no arguments: once the user has typed the
@@ -34,7 +35,7 @@ pub(super) fn detect_completion(text: &str) -> Option<(CompletionKind, String)> 
         // the menu closes — there is nothing to complete.
         "quit" | "help" if trailing_space || rest >= 1 => None,
         // `/model [arg]` — one optional model key.
-        "model" | "effort" => match (rest, trailing_space) {
+        "model" | "effort" | "theme" | "language" => match (rest, trailing_space) {
             (0, false) => Some((CompletionKind::Command, cmd.to_string())),
             (0, true) => Some((argument, String::new())),
             (1, false) => Some((argument, tokens[1].to_string())),
@@ -126,7 +127,13 @@ pub(super) fn apply_completion(app: &mut App) -> bool {
     if cur != app.input.text.len() || detect_completion(&app.input.text) != Some((c.kind, prefix)) {
         return false;
     }
-    app.input.text.truncate(before.len());
+    let start = before.len();
+    record(
+        app,
+        start..cur,
+        item.insert.len() + usize::from(item.trailing_space),
+    );
+    app.input.text.truncate(start);
     app.input.text.push_str(&item.insert);
     if item.trailing_space {
         app.input.text.push(' ')
@@ -169,14 +176,56 @@ fn snap_caret(app: &mut App) {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct Undo {
+    range: std::ops::Range<usize>,
+    removed: String,
+    cursor: usize,
+}
+fn record(app: &mut App, range: std::ops::Range<usize>, inserted: usize) {
+    if range.is_empty() && inserted == 0 {
+        return;
+    }
+    let input = &mut app.input;
+    let mut size = range.len() + input.undo.iter().map(|x| x.removed.len()).sum::<usize>();
+    while input.undo.len() >= 100 || size > 4 * 1024 * 1024 {
+        let Some(old) = input.undo.pop_front() else {
+            return;
+        };
+        size -= old.removed.len();
+    }
+    input.undo.push_back(Undo {
+        range: range.start..range.start + inserted,
+        removed: input.text[range].into(),
+        cursor: input.caret(),
+    });
+}
+pub(super) fn undo(app: &mut App) {
+    if let Some(change) = app.input.undo.pop_back() {
+        app.input.text.replace_range(change.range, &change.removed);
+        app.input.cursor = change.cursor;
+    }
+}
+pub(super) fn accepted(app: &mut App, line: String) {
+    app.input.history.push(line);
+    app.input.undo.clear();
+    app.input.text.clear();
+    app.input.cursor = 0;
+    app.input.hist_pos = app.input.history.len();
+    app.input.draft = None;
+    app.messages.bottom();
+    dismiss_completion(app);
+}
 pub(super) fn input_insert(app: &mut App, s: &str) {
     let i = app.input.caret();
+    record(app, i..i, s.len());
     app.input.text.insert_str(i, s);
     app.input.cursor = i + s.len();
     snap_caret(app);
 }
 
 pub(super) fn input_clear(app: &mut App) {
+    record(app, 0..app.input.text.len(), 0);
     app.input.draft = None;
     app.input.hist_pos = app.input.history.len();
     app.input.text.clear();
@@ -186,6 +235,7 @@ pub(super) fn input_clear(app: &mut App) {
 pub(super) fn delete_grapheme_back(app: &mut App) {
     let i = app.input.caret();
     let start = prev_grapheme_start(&app.input.text, i);
+    record(app, start..i, 0);
     app.input.text.replace_range(start..i, "");
     app.input.cursor = start;
     snap_caret(app);
@@ -194,6 +244,7 @@ pub(super) fn delete_grapheme_back(app: &mut App) {
 pub(super) fn delete_grapheme_forward(app: &mut App) {
     let i = app.input.caret();
     let end = next_grapheme_end(&app.input.text, i);
+    record(app, i..end, 0);
     app.input.text.replace_range(i..end, "");
     snap_caret(app);
 }
@@ -214,6 +265,7 @@ pub(super) fn delete_word_back(app: &mut App) {
     let i = app.input.caret();
     let before = &app.input.text[..i];
     let cut = before.trim_end().rfind(char::is_whitespace).unwrap_or(0);
+    record(app, cut..i, 0);
     app.input.text.replace_range(cut..i, "");
     app.input.cursor = cut;
     snap_caret(app);
@@ -228,7 +280,7 @@ pub(super) fn history(app: &mut App, d: i32) {
         return;
     }
     if app.input.draft.is_none() {
-        app.input.draft = Some(app.input.text.clone());
+        app.input.draft = Some((app.input.text.clone(), app.input.cursor));
     }
     let max = h.len();
     let pos = app.input.hist_pos.min(max);
@@ -238,12 +290,12 @@ pub(super) fn history(app: &mut App, d: i32) {
         (pos + 1).min(max)
     };
     app.input.hist_pos = next;
-    app.input.text = if next == max {
+    app.input.undo.clear();
+    (app.input.text, app.input.cursor) = if next == max {
         app.input.draft.take().unwrap_or_default()
     } else {
-        h[next].clone()
+        (h[next].clone(), h[next].len())
     };
-    app.input.cursor = app.input.text.len();
 }
 
 #[cfg(test)]
