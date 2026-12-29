@@ -151,9 +151,19 @@ async fn retry_keeps_its_body_and_a_text_answer_can_continue_in_the_same_run() {
         String::from_utf8_lossy(&next.stderr)
     );
     assert_eq!(f.rows().last().unwrap()["run_id"], 2);
+    assert!(!String::from_utf8_lossy(&next.stderr).contains("instructions changed"));
 
     let requests = f.requests.join().unwrap();
     assert_eq!(requests[0], requests[1]);
+    assert_eq!(requests[0]["system"], requests[2]["system"]);
+    let tui = requests[0]["system"].as_str().unwrap();
+    let plain = requests[3]["system"].as_str().unwrap();
+    assert!(tui.contains("scrollback") && !tui.contains("standard output"));
+    assert!(plain.contains("standard output") && !plain.contains("scrollback"));
+    for prompt in [tui, plain] {
+        assert!(prompt.starts_with(include_str!("../../src/agent/system.md").trim_end()));
+        assert!(!prompt.contains("AGENTS.md"));
+    }
     assert_eq!(
         requests[2]["messages"],
         json!([

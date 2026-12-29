@@ -1,6 +1,6 @@
 # jingwei · 精卫
 
-jingwei 是一个使用 Anthropic Messages 协议的单代理编码助手。它在启动目录中查找、阅读和修改代码。终端界面与脚本模式共用同一个执行循环。
+jingwei 是一个使用 Anthropic Messages 协议的单代理助手。它可以在启动目录中查找、阅读和修改文本文件。终端界面与脚本模式共用[英文系统提示词](src/agent/system.md)和同一个执行循环，各自向模型说明用户能看到什么、能否在执行中插话。
 
 模型只可以调用 **Glob、Read、Edit、Grep**。jingwei 没有命令执行、MCP 或后台代理能力。构建、测试和质量评估由使用者或 CI 执行。
 

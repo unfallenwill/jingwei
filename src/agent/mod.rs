@@ -15,7 +15,7 @@ use std::{path::Path, sync::Arc, time::Instant};
 
 pub struct Agent {
     config: ModelConfig,
-    system: String,
+    instructions: String,
     context: Context,
     workspace: Arc<std::sync::Mutex<Workspace>>,
 }
@@ -26,17 +26,12 @@ fn ms(t: Instant) -> u64 {
 impl Agent {
     pub fn new(root: &Path, config: &ModelConfig) -> Result<Self> {
         let workspace = Workspace::new(root)?;
-        let mut system = prompt::SYSTEM.to_string();
         let instructions = workspace
             .instructions()
             .map_err(|e| Error::Msg(format!("AGENTS.md: {e}")))?;
-        if !instructions.is_empty() {
-            system.push_str("\n\nProject instructions (AGENTS.md)\n");
-            system.push_str(&instructions)
-        }
         Ok(Self {
             config: config.clone(),
-            system,
+            instructions,
             context: Context::default(),
             workspace: Arc::new(std::sync::Mutex::new(workspace)),
         })
@@ -45,7 +40,7 @@ impl Agent {
         &self.config
     }
     pub fn prompt_id(&self) -> String {
-        crate::digest(self.system.as_bytes())
+        prompt::id(&self.instructions)
     }
     pub fn restore(&mut self, records: &[crate::Entry]) -> Result<bool> {
         self.context = Context::default();
@@ -73,7 +68,10 @@ impl Agent {
         self.context.apply(&start)?;
         self.user_message(input.into(), write)?;
         let mut steps = 0;
-        let result = self.run_steps(&mut steps, inbox, token, show, write).await;
+        let system = prompt::for_run(mode, &self.instructions);
+        let result = self
+            .run_steps(&system, &mut steps, inbox, token, show, write)
+            .await;
         let status = match &result {
             Ok(_) => Status::Completed,
             Err(Error::Interrupted) => Status::Cancelled,
@@ -97,6 +95,7 @@ impl Agent {
 
     async fn run_steps(
         &mut self,
+        system: &str,
         steps: &mut u32,
         inbox: Option<InputReceiver>,
         token: &CancelToken,
@@ -113,7 +112,7 @@ impl Agent {
                     self.user_message(input, write)?;
                 }
             }
-            let response = self.request(step, token, show, write).await?;
+            let response = self.request(system, step, token, show, write).await?;
             if response.stop_reason == "max_tokens" {
                 self.context.recover();
                 return Err(Error::Msg("model output truncated at max_tokens".into()));
@@ -150,6 +149,7 @@ impl Agent {
 
     async fn request(
         &mut self,
+        system: &str,
         step: u32,
         token: &CancelToken,
         show: &Show<'_>,
@@ -163,7 +163,7 @@ impl Agent {
             self.context.apply(&trim)?;
         }
         let messages = &self.context.messages;
-        let mut body = anthropic::body(&self.config, &self.system, messages);
+        let mut body = anthropic::body(&self.config, system, messages);
         body["tools"] = Value::Array(tools::schemas());
         let bytes = Arc::new(serde_json::to_vec(&body)?);
         let mut attempt = 1;
