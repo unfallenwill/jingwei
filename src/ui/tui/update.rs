@@ -65,7 +65,6 @@ fn msg(app: &mut App, m: Msg) -> Action {
                 elapsed: Duration::ZERO,
                 phase: "Waiting for model".into(),
                 preview: String::new(),
-                comment: None,
                 queued: Default::default(),
             });
             app.cancel_sent = false;

@@ -2,12 +2,16 @@
 //! area are repainted while the model or tools are running.
 use super::{
     conversation::{clean, text},
-    model::{App, Completion, Row},
+    model::{App, Completion, Row, Task},
 };
 use super::{markdown, theme::*};
 use crate::ui::{disp_width, elapsed_str, truncate_cols, wrap_cols, Usage};
 
-use ratatui::text::{Line, Span};
+use ratatui::{
+    style::Style,
+    text::{Line, Span},
+};
+mod operations;
 
 /// 26156 → "26.2k"; 2_600_000 → "2.6M"; small counts stay exact.
 fn humanize(n: u64) -> String {
@@ -30,16 +34,17 @@ fn cache_pct(total: &Usage) -> Option<f64> {
         .then(|| total.cache_read as f64 * 100.0 / read as f64)
 }
 
-/// Drop the leftmost segment first. The context gauge survives longest.
-pub fn bar_text(app: &App, max_w: usize) -> String {
+/// Keep identity on the left, usage and Trace on the right. Shed the hint
+/// first, then identity, then cache. The context gauge survives longest.
+fn bar_text(app: &App, max_w: usize) -> String {
     let i = &app.info;
-    let mut parts = Vec::new();
-    if !i.model.is_empty() {
-        parts.push(i.model.replace(char::is_control, " "))
-    }
-    if !i.effort.is_empty() {
-        parts.push(i.effort.into())
-    }
+    let model = i.model.replace(char::is_control, " ");
+    let identity = [model.as_str(), i.effort]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(SEPARATOR);
+    let mut parts = vec![];
     if let Some(p) = cache_pct(&app.status.total) {
         parts.push(format!("cache {p:.2}%"))
     }
@@ -49,6 +54,27 @@ pub fn bar_text(app: &App, max_w: usize) -> String {
             humanize(app.status.turn.context_in()),
             humanize(i.context_limit)
         ))
+    }
+    if !identity.is_empty() {
+        let right = parts.join(SEPARATOR);
+        let space = max_w.saturating_sub(disp_width(&identity) + disp_width(&right));
+        if space >= 4 {
+            let hint = if right.is_empty() {
+                "Ctrl+O Trace"
+            } else {
+                " · Ctrl+O Trace"
+            };
+            let hint = if space >= disp_width(hint) + 6 {
+                hint
+            } else {
+                ""
+            };
+            let pad = " ".repeat(space - 2 - disp_width(hint));
+            return format!("  {identity}{pad}{right}{hint}");
+        }
+        if right.is_empty() && disp_width(&identity) <= max_w {
+            return identity;
+        }
     }
     for index in 0..parts.len() {
         let text = parts[index..].join(SEPARATOR);
@@ -60,15 +86,7 @@ pub fn bar_text(app: &App, max_w: usize) -> String {
     String::new()
 }
 
-/// The inline pane: the only part of the primary screen jingwei draws.
-///
-/// ```text
-/// (streaming tail — only while a line is in flight)
-/// ───────────────────────────── rule
-/// ❯ the input, one row per line while composing
-/// ───────────────────────────── rule
-/// the ledger bar, flush right
-/// ```
+/// Activity, composer and status bar share the bottom of the terminal.
 #[derive(Debug, Clone)]
 pub struct Pane {
     pub lines: Vec<Line<'static>>,
@@ -82,9 +100,17 @@ pub struct Cursor {
     pub col: u16,
 }
 
-/// One dim separator rule spanning the width — the pane's frame.
-fn rule(w: usize) -> Line<'static> {
-    Line::from(Span::styled(RULE.repeat(w), THEME.subtle))
+/// Ratatui skips zero-width lines. A space lets the background cover the row.
+fn padding(style: Style) -> Line<'static> {
+    Line::styled(" ", style)
+}
+
+fn composer_edge(w: usize, theme: &Theme) -> Line<'static> {
+    if theme.input.bg.is_some() {
+        padding(theme.input)
+    } else {
+        Line::styled(RULE.repeat(w), theme.subtle)
+    }
 }
 
 fn fit(s: &str, w: usize) -> String {
@@ -119,44 +145,89 @@ fn tail(s: &str, w: usize) -> String {
     format!("…{}", &s[start..])
 }
 
+fn assistant_lines(source: &str, w: usize, out: &mut Vec<Line<'static>>) {
+    let start = out.len();
+    let indent = inset(w);
+    markdown::render(source.trim_end(), w - indent, &THEME, out);
+    if indent > 0 {
+        let mut first = true;
+        for line in &mut out[start..] {
+            if !line.spans.is_empty() {
+                let prefix = if first && !line.spans[0].content.starts_with(BULLET) {
+                    BULLET
+                } else {
+                    "  "
+                };
+                line.spans.insert(0, Span::styled(prefix, THEME.strong));
+                first = false;
+            }
+        }
+    }
+}
+
 fn activity(app: &App, w: usize, h: usize) -> Vec<Line<'static>> {
     let mut lines = vec![];
     let Some(task) = &app.status.task else {
         return lines;
     };
-    let room = h.saturating_sub(4).min(PREVIEW_LINES + 2);
-    if room == 0 {
+    let room = h.saturating_sub(4);
+    if room == 0 || task.recorded_end {
         return lines;
     }
-    let cap = room.saturating_sub(2);
-    if cap > 0 {
-        let comment;
-        let body = if task.preview.is_empty() {
-            comment = task
-                .comment
-                .map(|i| text(&app.trace.entries[i]))
-                .unwrap_or_default();
-            &comment
-        } else {
-            &task.preview
-        };
-        let mut parts = vec![];
-        for line in body.rsplit('\n') {
-            let suffix = tail(&clean(line), w * (cap + 1));
-            parts.extend(wrap_cols(&suffix, w).into_iter().rev().take(cap + 1));
-            if parts.len() > cap {
-                break;
+    if !app.summary.exploration.is_empty() {
+        lines.push(Line::default());
+        operations::exploration(&app.summary.exploration, w, &mut lines);
+    }
+    if room > 1 && !task.preview.trim().is_empty() {
+        if !lines.is_empty() || !app.rows.is_empty() {
+            lines.push(Line::default());
+        }
+        // Wrap first, then take the tail. Starting from the last N columns
+        // would shift every line to the left whenever one character arrives.
+        let start = lines.len();
+        assistant_lines(&task.preview, w, &mut lines);
+        let skip = (lines.len() - start).saturating_sub(PREVIEW_LINES);
+        if skip > 0 {
+            lines.drain(start..start + skip);
+            if inset(w) > 0 && !lines[start].spans.is_empty() {
+                lines[start].spans[0] = Span::styled("… ", THEME.muted);
             }
         }
-        let more = parts.len() > cap;
-        parts.truncate(cap);
-        parts.reverse();
-        if more {
-            parts[0] = truncate_cols(&format!("… {}", parts[0]), w)
-        }
-        lines.resize(cap - parts.len(), Line::default());
-        lines.extend(parts.into_iter().map(Line::from));
     }
+    if !lines.is_empty() || !app.rows.is_empty() {
+        lines.push(Line::default());
+    }
+    lines.push(activity_status(app, task, w));
+    if room > 1 {
+        if let Some(first) = task.queued.front() {
+            let more = task.queued.len() - 1;
+            let suffix = if more > 0 {
+                format!(" (+{more})")
+            } else {
+                String::new()
+            };
+            let label = format!("⏳ queued · {}", first.replace(char::is_control, " "));
+            let preview = fit(&label, w.saturating_sub(suffix.len()));
+            lines.push(Line::styled(
+                fit(&format!("{preview}{suffix}"), w),
+                THEME.active,
+            ))
+        }
+    }
+    // On short screens, sacrifice spacing before hiding useful text.
+    let mut excess = lines.len().saturating_sub(room);
+    lines.retain(|line| {
+        if excess > 0 && line.spans.is_empty() {
+            excess -= 1;
+            return false;
+        }
+        true
+    });
+    lines.drain(..excess);
+    lines
+}
+
+fn activity_status(app: &App, task: &Task, w: usize) -> Line<'static> {
     let phase = if app.cancel_sent {
         "Cancelling"
     } else {
@@ -175,7 +246,7 @@ fn activity(app: &App, w: usize, h: usize) -> Vec<Line<'static>> {
     } else {
         phase
     };
-    let mut activity = vec![Span::styled(format!("{ACTIVITY} "), THEME.active)];
+    let mut activity = vec![Span::styled(fit(&format!("{ACTIVITY} "), w), THEME.active)];
     let label = fit(&label, space);
     let (verb, target) = label.split_at(label.find(' ').unwrap_or(label.len()));
     activity.push(Span::styled(verb.to_owned(), THEME.strong));
@@ -183,42 +254,39 @@ fn activity(app: &App, w: usize, h: usize) -> Vec<Line<'static>> {
     if w >= disp_width(&duration) + 4 {
         activity.push(Span::styled(duration, THEME.muted));
     }
-    lines.push(Line::from(activity));
-    if room > 1 {
-        if let Some(first) = task.queued.front() {
-            let more = task.queued.len() - 1;
-            let suffix = if more > 0 {
-                format!(" (+{more})")
-            } else {
-                String::new()
-            };
-            let label = format!("⏳ queued · {}", first.replace(char::is_control, " "));
-            let preview = fit(&label, w.saturating_sub(suffix.len()));
-            lines.push(Line::styled(
-                fit(&format!("{preview}{suffix}"), w),
-                THEME.active,
-            ))
-        } else {
-            lines.push(Line::styled(
-                truncate_cols(&app.summary.stats(true), w),
-                THEME.muted,
-            ))
-        }
+    let mut status = Line::from(activity);
+    let stats = app.summary.stats();
+    if !stats.is_empty() && status.width() + disp_width(SEPARATOR) + disp_width(&stats) <= w {
+        status.push_span(Span::styled(format!("{SEPARATOR}{stats}"), THEME.muted));
     }
-    lines
+    let hint = if app.cancel_sent {
+        "Ctrl+C Exit"
+    } else {
+        "Ctrl+C Cancel"
+    };
+    let spare = w.saturating_sub(status.width() + disp_width(hint));
+    if spare >= 2 {
+        status.push_span(Span::styled(
+            format!("{}{hint}", " ".repeat(spare)),
+            THEME.subtle,
+        ));
+    }
+    status
 }
 
 pub fn pane(app: &App, w: u16, h: u16) -> Pane {
     let w = w.max(1) as usize;
     let h = h.max(1) as usize;
-    let mut lines = activity(app, w, h);
-    if h > 4 {
-        if let Some(c) = &app.completion {
-            lines.extend(menu_rows(c, w, (h - 4).min(MENU_ROWS)))
-        }
-    }
+    let menu = app
+        .completion
+        .as_ref()
+        .filter(|_| h > 4)
+        .map(|c| menu_rows(c, w, (h - 4).min(MENU_ROWS)))
+        .unwrap_or_default();
+    let mut lines = activity(app, w, h - menu.len());
+    lines.extend(menu);
     if h >= 4 {
-        lines.push(rule(w));
+        lines.push(composer_edge(w, &THEME));
     }
     let cap = h.saturating_sub(lines.len() + 2).max(1);
     let (rows, caret_row, caret_col) = input_rows(app, w, cap);
@@ -229,7 +297,7 @@ pub fn pane(app: &App, w: u16, h: u16) -> Pane {
     lines.extend(rows);
 
     if h >= 3 {
-        lines.push(rule(w));
+        lines.push(composer_edge(w, &THEME));
     }
     if h >= 2 {
         lines.push(status_row(app, w));
@@ -272,19 +340,40 @@ fn menu_rows(c: &Completion, w: usize, limit: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn prompt(first: bool, w: usize) -> Span<'static> {
-    if w <= prompt_w() {
-        Span::raw("")
-    } else if first {
-        Span::styled(PROMPT, THEME.accent)
+// Leave space for a wide grapheme and use the same inset when the draft is sent.
+fn inset(w: usize) -> usize {
+    if w >= INDENT + 2 {
+        INDENT
     } else {
-        Span::raw(" ".repeat(prompt_w()))
+        0
     }
 }
 
-/// The input block: one row per line of the draft (prompt gutter only
-/// on the first), horizontally scrolled on the caret's row, vertically
-/// windowed to `cap` rows. Returns the rows, caret row, and column.
+fn user_line(text: &str, w: usize, style: Style) -> Line<'static> {
+    Line::styled(format!("{}{text}", " ".repeat(inset(w))), style)
+}
+
+fn user_text_width(w: usize) -> usize {
+    // Give up the right padding before losing room for two wide glyphs.
+    let room = w - inset(w);
+    room - room.saturating_sub(4).min(INDENT)
+}
+
+fn user_message(text: &str, w: usize, style: Style, out: &mut Vec<Line<'static>>) {
+    if style.bg.is_some() {
+        out.push(padding(style));
+    }
+    for line in clean(text).split('\n') {
+        for chunk in wrap_cols(line, user_text_width(w)) {
+            out.push(user_line(&chunk, w, style));
+        }
+    }
+    if style.bg.is_some() {
+        out.push(padding(style));
+    }
+}
+
+/// Window the draft around the caret, both horizontally and vertically.
 fn input_rows(app: &App, w: usize, cap: usize) -> (Vec<Line<'static>>, usize, usize) {
     let text = &app.input.text;
     let i = app.input.caret();
@@ -300,21 +389,21 @@ fn input_rows(app: &App, w: usize, cap: usize) -> (Vec<Line<'static>>, usize, us
         (lines.len() - cap).min(line_idx)
     };
 
-    let gutter_w = if w > prompt_w() { prompt_w() } else { 0 };
-    let avail = w - gutter_w;
+    let gutter_w = inset(w);
+    let avail = user_text_width(w);
     let mut rows = vec![];
     let mut caret_row = 0;
-    let mut caret_col = prompt_w();
+    let mut caret_col = gutter_w;
     for (j, l) in lines.iter().enumerate().skip(start).take(cap) {
-        let gutter = prompt(j == 0, w);
-        if j == line_idx {
+        let shown = if j == line_idx {
             let (shown, col) = line_window(l, off, avail);
             caret_row = j - start;
             caret_col = gutter_w + col;
-            rows.push(Line::from(vec![gutter, Span::raw(shown)]));
+            shown
         } else {
-            rows.push(Line::from(vec![gutter, Span::raw(truncate_cols(l, avail))]));
-        }
+            fit(l, avail)
+        };
+        rows.push(user_line(&shown, w, THEME.input));
     }
     (rows, caret_row, caret_col)
 }
@@ -381,19 +470,7 @@ pub(super) fn tail_before(app: &App, w: usize, n: usize, end: usize) -> Vec<Line
 
 fn row_lines(row: &Row, w: usize, out: &mut Vec<Line<'static>>) {
     match row {
-        Row::UserMessage(t) => {
-            let avail = if w > prompt_w() + 1 {
-                w - prompt_w()
-            } else {
-                w
-            };
-            for (j, l) in clean(t).split('\n').enumerate() {
-                for (k, chunk) in wrap_cols(l, avail).into_iter().enumerate() {
-                    let gutter = prompt(j == 0 && k == 0, w.saturating_sub(1));
-                    out.push(Line::from(vec![gutter, Span::raw(chunk)]))
-                }
-            }
-        }
+        Row::UserMessage(t) => user_message(t, w, THEME.user, out),
         Row::Sep => out.push(Line::default()),
         Row::File(kind, path, note) => {
             let note = if w >= disp_width(note) + 12 {
@@ -445,18 +522,20 @@ fn row_lines(row: &Row, w: usize, out: &mut Vec<Line<'static>>) {
                 }
             }
         }
-        Row::Markdown(t) => markdown::render(&text(t), w, &THEME, out),
+        Row::Assistant(t) => assistant_lines(&text(t), w, out),
+        Row::Explored(group) => operations::exploration(group, w, out),
+        Row::Edited(edit) => operations::edit(edit, w, out),
         Row::Line(t) | Row::Summary(t) => {
-            let style = if matches!(row, Row::Summary(_)) {
-                THEME.muted
+            let (style, padding) = if matches!(row, Row::Summary(_)) {
+                (THEME.muted, inset(w))
             } else {
-                THEME.text
+                (THEME.text, 0)
             };
             for l in clean(t).split('\n') {
                 out.extend(
-                    wrap_cols(l, w)
+                    wrap_cols(l, w - padding)
                         .into_iter()
-                        .map(|s| Line::from(Span::styled(s, style))),
+                        .map(|s| Line::styled(format!("{}{s}", " ".repeat(padding)), style)),
                 )
             }
         }
@@ -568,14 +647,12 @@ mod tests {
     fn bar_segments_appear_as_data_arrives() {
         // nothing known, nothing happening: the bar says nothing
         assert_eq!(bar_text(&App::new(), BAR_W), "");
-        // identity arrives with the frontend's facts — the ledger flushes
-        // right, and with no traffic yet it is all there is to say
+        // With no traffic, only identity and the shortcut are available.
         let mut a = App::new();
         informed(&mut a);
-        assert_eq!(
-            bar_text(&a, BAR_W),
-            format!("{}test-model", " ".repeat(BAR_W - disp_width("test-model")))
-        );
+        let bar = bar_text(&a, BAR_W);
+        assert!(bar.starts_with("  test-model") && bar.ends_with("Ctrl+O Trace"));
+        assert_eq!(disp_width(&bar), BAR_W);
         // traffic without cache: still no cache segment (a permanent
         // "cache 0.00%" on non-caching endpoints is noise) — and the session
         // totals are not bar material at all
@@ -636,7 +713,7 @@ mod tests {
             ..Usage::default()
         };
 
-        // wide: everything, flush right
+        // wide: identity on the left, usage and shortcut on the right
         let wide = bar_text(&a, 120);
         assert!(
             wide.contains("test-model")
@@ -644,11 +721,17 @@ mod tests {
                 && wide.contains("ctx 45.0k/1.0M"),
             "{wide}"
         );
-        assert!(wide.starts_with(' '), "flush right: {wide}");
+        assert!(
+            wide.starts_with("  test-model") && wide.ends_with("Ctrl+O Trace"),
+            "{wide}"
+        );
 
-        // narrower: identity sheds first — the banner already said it
+        // narrower: identity and the shortcut disappear
         let mid = bar_text(&a, 38);
-        assert!(!mid.contains("test-model"), "model shed: {mid}");
+        assert!(
+            !mid.contains("test-model") && !mid.contains("Trace"),
+            "model shed: {mid}"
+        );
         assert!(
             mid.contains("cache 30.77%") && mid.contains("ctx 45.0k/1.0M"),
             "{mid}"
@@ -671,10 +754,7 @@ mod tests {
 
         // the one-physical-row law holds through every width
         for w in [10, 20, 35, 50, 120] {
-            assert!(
-                disp_width(&truncate_cols(&bar_text(&a, w), w)) <= w,
-                "w={w}"
-            );
+            assert!(disp_width(&bar_text(&a, w)) <= w, "w={w}");
         }
     }
     #[test]
@@ -714,19 +794,107 @@ mod tests {
     }
 
     #[test]
-    fn pane_is_framed_by_rules_tail_input_bar() {
+    fn draft_and_history_preserve_literal_markers_without_adding_a_prompt() {
+        let mut a = App::new();
+        type_str(&mut a, "> 精卫");
+        a.rows.push(Row::UserMessage(a.input.text.clone()));
+        let draft = pane(&a, 18, 10);
+        let history = flush_lines(&a, 18, 0);
+        assert_eq!(draft.lines[1].to_string(), "  > 精卫");
+        let pad = usize::from(THEME.user.bg.is_some());
+        assert_eq!(history[pad].to_string(), draft.lines[1].to_string());
+        assert_eq!(draft.cursor.unwrap().col, 8);
+        let narrow = flush_lines(&a, 6, 0);
+        assert_eq!(texts_of(&narrow[pad..pad + 2]), ["  > 精", "  卫"]);
+    }
+
+    #[test]
+    fn user_padding_surrounds_the_whole_message_including_wrapped_lines_and_empty_drafts() {
+        use ratatui::{buffer::Buffer, layout::Rect, text::Text, widgets::Widget};
+        for light in [false, true] {
+            let t = Theme::new(true, light);
+            let mut lines = Vec::new();
+            user_message("精卫填海中\n第二行", 12, t.user, &mut lines);
+            assert_eq!(
+                texts_of(&lines),
+                [" ", "  精卫填海", "  中", "  第二行", " "]
+            );
+            lines.extend([
+                composer_edge(12, &t),
+                user_line("", 12, t.input),
+                composer_edge(12, &t),
+            ]);
+            let area = Rect::new(0, 0, 12, 8);
+            let mut buffer = Buffer::empty(area);
+            Text::from(lines).render(area, &mut buffer);
+            for y in 0..area.height {
+                let style = if y < 5 { t.user } else { t.input };
+                for x in [0, 2, 10, 11] {
+                    assert_eq!(buffer[(x, y)].bg, style.bg.unwrap(), "{x}, {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_resize_reflows_the_message_inside_the_same_padding() {
+        let mut app = App::new();
+        app.rows.push(Row::UserMessage("第一行第二行".into()));
+        let pad = usize::from(THEME.user.bg.is_some());
+        for (w, count) in [(24, 1), (10, 2)] {
+            let history = flush_lines(&app, w, 0);
+            assert_eq!(history.len(), count + 2 * pad);
+            assert_eq!(transcript_tail(&app, w, 8), history);
+            assert_eq!(transcript_tail(&app, w, 1), &history[history.len() - 1..]);
+        }
+    }
+
+    #[test]
+    fn a_short_screen_keeps_preview_text_ahead_of_optional_spacing() {
+        let mut a = App::new();
+        a.rows.push(Row::UserMessage("review".into()));
+        update(&mut a, Ev::Msg(Msg::TaskBegin));
+        a.status.task.as_mut().unwrap().preview = "精卫".into();
+        let lines = texts_of(&activity(&a, 40, 6));
+        assert_eq!(lines[0], "• 精卫");
+        assert!(lines[1].contains("Waiting"));
+    }
+
+    #[test]
+    fn a_new_character_only_changes_the_last_unfinished_preview_line() {
+        let mut a = App::new();
+        update(&mut a, Ev::Msg(Msg::TaskBegin));
+        assert_eq!(activity(&a, 20, 24).len(), 1);
+        a.status.task.as_mut().unwrap().preview = "abcdefghijklmnopqrstuvwxyz".repeat(6);
+        let before = texts_of(&activity(&a, 20, 24));
+        a.status.task.as_mut().unwrap().preview.push('!');
+        let after = texts_of(&activity(&a, 20, 24));
+        assert_eq!(&before[..PREVIEW_LINES - 1], &after[..PREVIEW_LINES - 1]);
+        assert!(after[PREVIEW_LINES - 1].ends_with('!'));
+    }
+    #[test]
+    fn pane_frames_input_with_padding_or_rules_and_anchors_the_bar() {
         let mut a = App::new();
         let p = pane(&a, 80, 24);
         let texts = texts_of(&p.lines);
         assert_eq!(texts.len(), 4, "rule, input, rule, bar: {texts:?}");
-        assert!(texts[0].starts_with("─────"), "top rule: {texts:?}");
-        assert!(texts[1].starts_with("❯ "), "input row carries the prompt");
-        assert!(texts[2].starts_with("─────"), "bottom rule: {texts:?}");
+        let frame = if THEME.input.bg.is_some() {
+            " ".into()
+        } else {
+            "─".repeat(80)
+        };
+        assert_eq!(texts[0], frame);
+        assert_eq!(texts[1], "  ");
+        assert_eq!(texts[2], frame);
+        for row in &p.lines[..3] {
+            assert_eq!(row.style.bg, THEME.input.bg);
+        }
+        assert_eq!(p.lines[3].style.bg, None);
         assert_eq!(
             p.cursor,
             Some(Cursor {
                 row: 1,
-                col: prompt_w() as u16
+                col: INDENT as u16
             })
         );
 
@@ -779,18 +947,9 @@ mod tests {
                 "the top rule only follows the menu: {t:?}"
             );
         }
-        assert!(
-            open[top_rule_open].starts_with("─────"),
-            "the top rule still frames the input: {open:?}"
-        );
-        assert!(
-            open[input_row_open].starts_with('❯'),
-            "the input row carries the prompt under the rule: {open:?}"
-        );
-        assert!(
-            open[open.len() - 2].starts_with("─────"),
-            "the bottom rule stays one row above the bar: {open:?}"
-        );
+        assert_eq!(open[top_rule_open], composer_edge(80, &THEME).to_string());
+        assert_eq!(open[input_row_open], "  /");
+        assert_eq!(open[open.len() - 2], composer_edge(80, &THEME).to_string());
 
         // Esc dismisses the menu — the frame is back at the bottom of the pane.
         dismiss_completion(&mut a);
@@ -808,7 +967,7 @@ mod tests {
             closed[1], open[input_row_open],
             "the input row is the same content, just higher up"
         );
-        assert!(closed[2].starts_with("─────"), "bottom rule: {closed:?}");
+        assert_eq!(closed[2], composer_edge(80, &THEME).to_string());
     }
 
     #[test]
@@ -819,20 +978,13 @@ mod tests {
         type_str(&mut a, "tw");
         let p = pane(&a, 40, 24);
         let texts = texts_of(&p.lines);
-        assert_eq!(
-            texts[1], "❯ one",
-            "first line carries the prompt: {texts:?}"
-        );
-        assert_eq!(
-            texts[2],
-            format!("{}tw", " ".repeat(prompt_w())),
-            "continuation aligns under the prompt"
-        );
+        assert_eq!(texts[1], "  one");
+        assert_eq!(texts[2], "  tw");
         assert_eq!(
             p.cursor,
             Some(Cursor {
                 row: 2,
-                col: (prompt_w() + 2) as u16
+                col: (INDENT + 2) as u16
             })
         );
     }
@@ -882,7 +1034,7 @@ mod tests {
             p.cursor,
             Some(Cursor {
                 row: 1,
-                col: (prompt_w() + disp_width("精卫 fill")) as u16
+                col: (INDENT + disp_width("精卫 fill")) as u16
             })
         );
         // walk back over a wide char: the column drops by 2
@@ -892,7 +1044,7 @@ mod tests {
             p.cursor,
             Some(Cursor {
                 row: 1,
-                col: (prompt_w() + disp_width("精卫 fil")) as u16
+                col: (INDENT + disp_width("精卫 fil")) as u16
             })
         );
     }
@@ -1014,13 +1166,13 @@ mod tests {
         let p = pane(&a, 20, 24);
         let texts = texts_of(&p.lines);
         assert!(
-            texts[1].starts_with("❯ …"),
+            texts[1].starts_with("  …"),
             "the front of the line is dropped: {texts:?}"
         );
         assert!(disp_width(&texts[1]) <= 20, "the row still fits: {texts:?}");
         assert_eq!(
             p.cursor.unwrap().col,
-            (prompt_w() + 15) as u16,
+            (INDENT + 13) as u16,
             "the caret rides the window"
         );
     }
@@ -1061,23 +1213,13 @@ mod tests {
         }
     }
 
-    /// A multi-line task echoes as one row per line, the continuation
-    /// lines lining up under the prompt.
     #[test]
-    fn a_continuation_line_lines_up_under_the_prompt() {
+    fn multi_line_task_keeps_its_left_inset() {
         let mut a = App::new();
         a.rows.push(Row::UserMessage("first\nsecond".into()));
-        let texts = texts_of(&flush_lines(&a, 40, 0));
-        assert_eq!(texts.len(), 2, "one row per line of the task: {texts:?}");
-        assert!(
-            texts[0].starts_with("❯ "),
-            "the first line carries the prompt: {texts:?}"
-        );
-        assert_eq!(
-            texts[1],
-            format!("{}second", " ".repeat(prompt_w())),
-            "the continuation aligns: {texts:?}"
-        );
+        let lines = flush_lines(&a, 40, 0);
+        let pad = usize::from(THEME.user.bg.is_some());
+        assert_eq!(texts_of(&lines[pad..pad + 2]), ["  first", "  second"]);
     }
 
     #[test]

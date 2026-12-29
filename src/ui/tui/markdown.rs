@@ -1,4 +1,4 @@
-//! Conservative formatting for completed answers. Unsupported syntax stays literal.
+//! Conservative formatting for assistant text. Unsupported syntax stays literal.
 use super::theme::{Theme, BULLET, QUOTE};
 use crate::ui::{clean_line, disp_width};
 use ratatui::{
@@ -6,6 +6,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthChar;
 
 pub(super) fn render(source: &str, width: usize, t: &Theme, out: &mut Vec<Line<'static>>) {
     let mut fence = None;
@@ -54,6 +55,9 @@ pub(super) fn render(source: &str, width: usize, t: &Theme, out: &mut Vec<Line<'
                 && !body[2..].trim().is_empty()
             {
                 quote = body.starts_with('>');
+                if quote {
+                    style = t.muted;
+                }
                 prefix = format!("{indent}{}", if quote { QUOTE } else { BULLET });
                 content = &body[2..];
             }
@@ -103,8 +107,8 @@ pub(super) fn render(source: &str, width: usize, t: &Theme, out: &mut Vec<Line<'
     }
 }
 
-// Consume entire delimiter runs. Backticks protect their contents; only
-// isolated, balanced double stars at word boundaries can remove characters.
+// CJK text commonly touches emphasis without a space. Preserve stars in
+// identifiers and glob patterns, and keep backtick contents literal.
 fn inline(mut s: &str, normal: Style, t: &Theme, emit: &mut impl FnMut(&str, Style)) {
     while let Some(i) = s.find(['*', '`']) {
         let tail = &s[i..];
@@ -115,7 +119,7 @@ fn inline(mut s: &str, normal: Style, t: &Theme, emit: &mut impl FnMut(&str, Sty
         if before.ends_with('\\')
             || (mark == b'*'
                 && (n != 2
-                    || !before.ends_with(char::is_whitespace) && !before.is_empty()
+                    || before.ends_with(|ch: char| !ch.is_whitespace() && ch.width() != Some(2))
                     || rest.starts_with(char::is_whitespace)))
         {
             emit(&s[..i + n], normal);
@@ -137,7 +141,7 @@ fn inline(mut s: &str, normal: Style, t: &Theme, emit: &mut impl FnMut(&str, Sty
             }
             emit(before, normal);
             emit(&tail[..n], t.subtle);
-            emit(&rest[..j], normal);
+            emit(&rest[..j], t.code);
             emit(&tail[..n], t.subtle);
             s = &rest[j + n..];
         } else {
@@ -147,7 +151,8 @@ fn inline(mut s: &str, normal: Style, t: &Theme, emit: &mut impl FnMut(&str, Sty
             let text = &rest[..j];
             if rest[j..].starts_with("**")
                 && !rest[j + 2..].starts_with(['*', '/', '\\'])
-                && !rest[j + 2..].starts_with(char::is_alphanumeric)
+                && !rest[j + 2..]
+                    .starts_with(|ch: char| ch.is_alphanumeric() && ch.width() != Some(2))
                 && !text.ends_with(char::is_whitespace)
                 && !text.ends_with('\\')
             {
@@ -168,7 +173,7 @@ mod tests {
     use super::*;
     fn rows(s: &str, w: usize) -> Vec<Line<'static>> {
         let mut lines = vec![];
-        render(s, w, &Theme::new(true), &mut lines);
+        render(s, w, &Theme::new(true, false), &mut lines);
         lines
     }
     fn plain(s: &str, w: usize) -> Vec<String> {
@@ -205,18 +210,22 @@ mod tests {
     }
     #[test]
     fn headings_and_inline_preserve_code_and_style() {
-        let t = Theme::new(true);
+        let t = Theme::new(true, false);
         let l = rows("### Title\n**bold** and `**code**`", 80);
         assert_eq!(l[0].to_string(), "Title");
         assert_eq!(l[0].spans[0].style, t.strong);
         assert_eq!(l[1].to_string(), "bold and `**code**`");
         assert_eq!(l[1].spans[0].style, t.strong);
         assert_eq!(l[1].spans[2].style, t.subtle);
-        assert_eq!(l[1].spans[3].style, t.text);
+        assert_eq!(l[1].spans[3].style, t.code);
         assert!(l
             .iter()
             .flat_map(|l| &l.spans)
-            .all(|s| s.style.fg.is_none() && s.style.bg.is_none()));
+            .all(|s| s.style.bg.is_none()));
+        assert_eq!(rows("> source", 80)[0].spans.last().unwrap().style, t.muted);
+        let line = rows("因此，**只需改一处**就行。", 80);
+        assert_eq!(line[0].to_string(), "因此，只需改一处就行。");
+        assert_eq!(line[0].spans[1].style, t.strong);
     }
     #[test]
     fn hanging_indent_and_quote_use_display_columns() {
@@ -244,7 +253,10 @@ mod tests {
                 .iter()
                 .all(|s| disp_width(s) <= w || s.graphemes(true).count() == 1));
             for l in rows("**abcdefgh**", w) {
-                assert!(l.spans.iter().all(|s| s.style == Theme::new(false).strong));
+                assert!(l
+                    .spans
+                    .iter()
+                    .all(|s| s.style == Theme::new(false, false).strong));
             }
         }
         assert_eq!(plain("a\x1bb", 10), ["a b"]);

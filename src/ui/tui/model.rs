@@ -22,14 +22,38 @@ pub enum Mode {
 pub enum Row {
     UserMessage(String),
     Line(String),
-    /// A model answer, rendered as Markdown: the shared record keeps the model's text,
-    /// kept raw — the view parses it at render time so a resize re-wraps it
-    /// and the transcript keeps the single authority it always had.
-    Markdown(std::sync::Arc<jingwei::Entry>),
+    /// Updates and final answers share Trace records and reflow on resize.
+    Assistant(std::sync::Arc<jingwei::Entry>),
+    Explored(Exploration),
+    Edited(Edit),
     Summary(String),
     File(String, String, String),
     Note(Sev, String),
     Sep,
+}
+
+/// Consecutive lookups stay in the live pane until the next conversation block.
+#[derive(Clone, Debug, Default)]
+pub struct Exploration {
+    pub searches: Vec<String>,
+    pub reads: Vec<String>,
+}
+
+impl Exploration {
+    pub fn is_empty(&self) -> bool {
+        self.reads.is_empty() && self.searches.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Edit {
+    pub path: String,
+    pub line: Option<u64>,
+    pub created: bool,
+    pub removed: usize,
+    pub added: usize,
+    /// Only small, confirmed replacements are copied from Trace.
+    pub excerpt: Option<(String, String)>,
 }
 
 /// The line editor: text plus a byte-cursor kept on grapheme boundaries.
@@ -96,7 +120,6 @@ pub struct Task {
     pub elapsed: Duration,
     pub phase: String,
     pub preview: String,
-    pub comment: Option<usize>,
     /// Redacted previews awaiting UserMessage records, including the first.
     pub queued: VecDeque<String>,
 }

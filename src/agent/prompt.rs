@@ -6,7 +6,7 @@ Read existing material before editing it and verify changes by reading the affec
 You cannot run commands, builds, or tests. Never claim to have run them. \
 Use the user's language unless they request another.";
 
-const TUI: &str = "The user is working in an interactive terminal. Text you send alongside tool calls appears in a temporary preview. The final answer and a summary stay in the terminal scrollback. \
+const TUI: &str = "The user is working in an interactive terminal. Text you send alongside tool calls stays in the terminal scrollback once the response is complete. \
 The terminal shows current activity and cumulative counts. The user can inspect tool inputs and results in Trace. \
 They can interrupt or send a follow-up. A follow-up reaches you on the next turn, after the current batch of tools has finished.";
 
