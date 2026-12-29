@@ -26,9 +26,9 @@ pub struct Conversation {
     pub warning: bool,
 }
 impl AppConfig {
-    pub fn preview_filter(&self) -> impl Fn(&mut String, usize) {
+    pub fn preview_filter(&self) -> impl Fn(&mut String) {
         let keys = self.settings.redactor();
-        move |text, budget| keys.apply_to_tail(text, budget.max(4096))
+        move |text| keys.apply(text)
     }
 
     pub fn redact_inputs(&self, inputs: &mut [String]) {

@@ -288,7 +288,11 @@ pub fn render(app: &mut App, width: u16, height: u16) -> Vec<Line<'static>> {
         let cur = n.cursor(t.items.len());
         for (j, item) in t.items.iter().enumerate().skip(n.top).take(page) {
             let sec = item.elapsed_ms / 1000;
-            let mark = if j == cur { SELECTED } else { "  " };
+            let mark = if j == cur {
+                Span::styled(SELECTED, THEME.focus)
+            } else {
+                Span::raw(" ")
+            };
             let time = format!("{:02}:{:02}  ", sec / 60, sec % 60);
             let label = label(t, item).replace(char::is_control, " ");
             let failed = matches!(
@@ -301,7 +305,7 @@ pub fn render(app: &mut App, width: u16, height: u16) -> Vec<Line<'static>> {
                 item.end.map(|e| &t.entries[e].record),
                 Some(Record::RequestError { .. })
             ) || matches!(item.end.map(|e|&t.entries[e].record),Some(Record::ToolResult{status,..}) if status=="error");
-            let mut spans = vec![Span::styled(mark, THEME.accent)];
+            let mut spans = vec![mark, Span::raw(" ")];
             let mut room = w.saturating_sub(2);
             if room >= time.len() + 8 {
                 room -= time.len();
@@ -311,10 +315,17 @@ pub fn render(app: &mut App, width: u16, height: u16) -> Vec<Line<'static>> {
                 spans.push(Span::styled("! ", THEME.error));
                 room = room.saturating_sub(2);
             }
-            spans.push(Span::styled(
-                truncate_cols(&label, room),
-                if j == cur { THEME.strong } else { THEME.text },
-            ));
+            let label = truncate_cols(&label, room);
+            if let Some(call) = t.block(item).filter(|b| b["type"] == "tool_use") {
+                let (verb, rest) = label.split_at(label.find(' ').unwrap_or(label.len()));
+                spans.push(Span::styled(
+                    verb.to_owned(),
+                    THEME.tool(call["name"].as_str().unwrap_or("")),
+                ));
+                spans.push(Span::styled(rest.to_owned(), THEME.secondary));
+            } else {
+                spans.push(Span::styled(label, THEME.text));
+            }
             lines.push(Line::from(spans));
         }
         if t.items.is_empty() {

@@ -587,7 +587,7 @@ fn tui_keeps_status_at_bottom_and_submits_only_explicit_commands() {
             bytes.extend_from_slice(&buf[..n]);
             let output = String::from_utf8_lossy(&bytes);
             if output.contains(needle) {
-                return;
+                return output.into_owned();
             }
         }
         panic!(
@@ -595,8 +595,10 @@ fn tui_keeps_status_at_bottom_and_submits_only_explicit_commands() {
             String::from_utf8_lossy(&bytes)
         );
     };
-    until(b"", "\x1b[6n");
-    until(b"\x1b[1;1R", "\x1b[22;3H");
+    let entered = until(b"", "\x1b[22;3H");
+    for mode in ["1049", "1006", "2004"] {
+        assert!(entered.contains(&format!("\x1b[?{mode}h")));
+    }
     until(b"/", "leave session");
     until(b"\x1b", "\x1b[22;4H");
     until(b"\x03", "\x1b[22;3H");
@@ -619,13 +621,16 @@ fn tui_keeps_status_at_bottom_and_submits_only_explicit_commands() {
     until(b"\x0f", "\x1b[28;3H");
     until(b"check\r", "Waiting");
     started.recv_timeout(Duration::from_secs(4)).unwrap();
-    until(
-        b"\x1b[200~say test-secret\x1b[201~\r",
-        "queued · say [redacted]",
-    );
+    // A differential redraw may skip the unchanged space after "queued"
+    // with a cursor move, even though the visible line is continuous.
+    let queued = until(b"\x1b[200~say test-secret\x1b[201~\r", "say [redacted]");
+    assert!(queued.contains("queued"));
     release.send(()).unwrap();
     until(b"", "done");
-    until(b"\x04", "\x1b[?2004l");
+    let restored = until(b"\x04", "\x1b[?1049l");
+    for mode in ["1006", "2004"] {
+        assert!(restored.contains(&format!("\x1b[?{mode}l")));
+    }
     assert!(child.wait().unwrap().success());
     let requests = f.requests.join().unwrap();
     assert_eq!(requests.len(), 2);

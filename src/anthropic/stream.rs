@@ -37,8 +37,14 @@ impl Decoder {
                 }
                 if block["type"] == "thinking" {
                     show(Progress::Thinking)
-                } else if let Some(text) = block["text"].as_str() {
-                    show(Progress::Text(text.into()))
+                } else if block["type"] == "text" {
+                    // Match the line break between public blocks in the recorded answer.
+                    if self.blocks.iter().any(|b| b["type"] == "text") {
+                        show(Progress::Text("\n".into()));
+                    }
+                    if let Some(text) = block["text"].as_str() {
+                        show(Progress::Text(text.into()))
+                    }
                 }
                 self.blocks.push(block.clone());
                 self.open = true;
@@ -61,7 +67,7 @@ impl Decoder {
                     }
                     for k in ["text", "thinking", "signature"] {
                         if let Some(s) = d[k].as_str() {
-                            if k == "text" {
+                            if k == "text" && b["type"] == "text" {
                                 show(Progress::Text(s.into()))
                             }
                             if b[k].is_null() {
@@ -96,6 +102,28 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_block_boundaries_match_the_recorded_markdown() {
+        let mut d = Decoder::default();
+        let preview = std::sync::Mutex::new(String::new());
+        for event in [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"## Title"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"thinking","text":"private"}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"text":"hidden"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":"**bo"}}),
+            json!({"type":"content_block_delta","index":2,"delta":{"text":"ld**"}}),
+        ] {
+            d.push(event, &|p| {
+                if let Progress::Text(part) = p {
+                    preview.lock().unwrap().push_str(&part)
+                }
+            })
+            .unwrap();
+        }
+        assert_eq!(preview.into_inner().unwrap(), "## Title\n**bold**");
+    }
     #[test]
     fn streamed_usage_signatures_and_final_answer() {
         let mut d = Decoder::default();

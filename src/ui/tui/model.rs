@@ -4,7 +4,8 @@
 //! that a test can pin.
 
 use crate::ui::{Sev, Usage};
-use std::{collections::VecDeque, time::Duration};
+use jingwei::{Entry, Record};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 /// The one heartbeat cadence; the task clock accumulates the *measured*
 /// deltas each tick carries (see [`crate::ui::tui::update::Ev::Tick`]). Keeping
@@ -22,38 +23,67 @@ pub enum Mode {
 pub enum Row {
     UserMessage(String),
     Line(String),
-    /// Updates and final answers share Trace records and reflow on resize.
-    Assistant(std::sync::Arc<jingwei::Entry>),
-    Explored(Exploration),
-    Edited(Edit),
+    Assistant(Arc<Entry>),
+    Group(Group),
+    Report(Report),
     Summary(String),
     File(String, String, String),
     Note(Sev, String),
-    Sep,
 }
 
-/// Consecutive lookups stay in the live pane until the next conversation block.
-#[derive(Clone, Debug, Default)]
-pub struct Exploration {
-    pub searches: Vec<String>,
-    pub reads: Vec<String>,
+/// Transcript rows are append-only. Their indices stay unique even after
+/// switching sessions, where tool IDs and run numbers can be reused.
+#[derive(Clone, Debug)]
+pub struct Group {
+    pub intent: Option<Arc<Entry>>,
+    pub calls: Vec<Call>,
 }
 
-impl Exploration {
-    pub fn is_empty(&self) -> bool {
-        self.reads.is_empty() && self.searches.is_empty()
+/// Reference the same redacted entries as Trace, including after a model switch.
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub response: Arc<Entry>,
+    pub block: usize,
+    pub result: CallResult,
+}
+
+#[derive(Clone, Debug)]
+pub enum CallResult {
+    Pending,
+    Recorded(Arc<Entry>),
+    Missing,
+}
+
+impl Call {
+    pub fn request(&self) -> &serde_json::Value {
+        let Record::Response { content, .. } = &self.response.record else {
+            unreachable!("calls belong to response blocks")
+        };
+        &content[self.block]
+    }
+    pub fn outcome(&self) -> Option<&Record> {
+        match &self.result {
+            CallResult::Recorded(entry) => Some(&entry.record),
+            _ => None,
+        }
+    }
+    pub fn status(&self) -> &str {
+        match self.outcome() {
+            Some(Record::ToolResult {
+                error_kind: Some(kind),
+                ..
+            }) if kind == "unknown" => "unknown",
+            Some(Record::ToolResult { status, .. }) => status,
+            _ if matches!(self.result, CallResult::Pending) => "pending",
+            _ => "unknown",
+        }
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct Edit {
-    pub path: String,
-    pub line: Option<u64>,
-    pub created: bool,
-    pub removed: usize,
-    pub added: usize,
-    /// Only small, confirmed replacements are copied from Trace.
-    pub excerpt: Option<(String, String)>,
+pub struct Report {
+    pub status: jingwei::Status,
+    pub duration: Option<Duration>,
 }
 
 /// The line editor: text plus a byte-cursor kept on grapheme boundaries.
@@ -130,6 +160,7 @@ pub struct App {
     pub rows: Vec<Row>,
     pub trace: jingwei::trace::Trace,
     pub navigation: super::trace::Navigation,
+    pub messages: super::view::Transcript,
     pub summary: super::conversation::Summary,
     pub input: Input,
     pub status: Status,
@@ -203,6 +234,7 @@ impl App {
             rows: vec![],
             trace: Default::default(),
             navigation: Default::default(),
+            messages: Default::default(),
             summary: Default::default(),
             input: Input::default(),
             status: Status::default(),

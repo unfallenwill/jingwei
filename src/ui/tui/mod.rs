@@ -98,6 +98,8 @@ pub async fn run(cfg: Arc<AppConfig>, mut conversation: Conversation) -> crate::
                 use crossterm::event::Event;
                 let event = match maybe {
                     Some(Event::Key(k)) => Ev::Key(k),
+                    Some(Event::Mouse(m)) if m.kind == crossterm::event::MouseEventKind::Moved => continue,
+                    Some(Event::Mouse(m)) => Ev::Mouse(m),
                     Some(Event::Paste(p)) => Ev::Paste(p),
                     Some(Event::Resize(..)) => { trace_dirty = true; continue; }
                     Some(_) => continue,
@@ -122,7 +124,7 @@ pub async fn run(cfg: Arc<AppConfig>, mut conversation: Conversation) -> crate::
                     step(&mut app, Ev::Msg(m));
                 }
                 if let Some(task) = &mut app.status.task {
-                    filter_preview(&mut task.preview, screen.width() * (theme::PREVIEW_LINES + 1) * 4);
+                    filter_preview(&mut task.preview);
                 }
             }
             _ = tick.tick(), if app.working() => {
@@ -169,6 +171,18 @@ fn handle(
 ) {
     let line = match action {
         Action::Submit(line) => line,
+        Action::Copy(text) => {
+            if let Err(e) = crossterm::execute!(
+                io::stdout(),
+                crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)
+            ) {
+                sink.show(Msg::Note {
+                    sev: Sev::Warn,
+                    text: format!("Copy failed: {e}"),
+                });
+            }
+            return;
+        }
         Action::Cancel => {
             if let Some(a) = run {
                 a.scope.cancel()
@@ -179,7 +193,7 @@ fn handle(
     };
     const HELP: &str = concat!(
         "/model [provider/model] · /effort [level|default] · ",
-        "changes start a new session · Ctrl+O Trace · /help · /quit"
+        "changes start a new session · F2 History · Enter Expand · End Latest · Ctrl+Y Copy selection · Ctrl+O Trace · /help · /quit"
     );
     if let Some(rest) = line.strip_prefix('/') {
         let mut words = rest.split_whitespace();
@@ -296,6 +310,7 @@ fn edit(app: &mut App, event: Ev, cfg: &AppConfig) -> Action {
         .then(|| app.input.text.clone());
     let action = step(app, event);
     if app.mode != Mode::Conversation
+        || app.messages.is_focused()
         || app.working()
         || app.input.caret() != app.input.text.len()
         || app.input.text.contains('\n')

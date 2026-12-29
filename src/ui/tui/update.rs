@@ -9,7 +9,7 @@ use super::model::{App, Mode, Row, Task};
 #[cfg(test)]
 use super::model::{CompletionItem, CompletionKind};
 use crate::ui::Msg;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use std::time::Duration;
 
 /// What the run loop should do after an update.
@@ -17,6 +17,7 @@ use std::time::Duration;
 pub enum Action {
     /// Start a task or add input to the current run.
     Submit(String),
+    Copy(String),
     Cancel,
     /// Nothing — just redraw.
     None,
@@ -24,6 +25,7 @@ pub enum Action {
 
 pub enum Ev {
     Key(KeyEvent),
+    Mouse(MouseEvent),
     Paste(String),
     Msg(Msg),
     /// A heartbeat carrying the *measured* time since the previous tick.
@@ -37,8 +39,25 @@ pub fn update(app: &mut App, ev: Ev) -> Action {
     match ev {
         Ev::Tick(dt) => tick(app, dt),
         Ev::Msg(m) => msg(app, m),
+        Ev::Mouse(event) => {
+            if app.mode == Mode::Conversation {
+                app.messages.mouse(event);
+                if app.messages.is_focused() {
+                    dismiss_completion(app);
+                }
+            } else {
+                let key = match event.kind {
+                    MouseEventKind::ScrollUp => KeyCode::Up,
+                    MouseEventKind::ScrollDown => KeyCode::Down,
+                    _ => return Action::None,
+                };
+                app.navigation.key(key, app.trace.items.len());
+            }
+            Action::None
+        }
         Ev::Paste(p) => {
             if app.mode == Mode::Conversation {
+                app.messages.bottom();
                 let p = p.replace("\r\n", "\n").replace('\r', "\n");
                 input_insert(app, &crate::ui::clean_line(&p));
             }
@@ -56,6 +75,9 @@ fn tick(app: &mut App, dt: Duration) -> Action {
 }
 
 fn msg(app: &mut App, m: Msg) -> Action {
+    if matches!(&m, Msg::Note { .. } | Msg::Banner(_) | Msg::TaskEnd(_)) {
+        app.messages.notify();
+    }
     match m {
         Msg::Banner(b) => app.rows.push(Row::Line(b)),
         Msg::TaskBegin => {
@@ -119,6 +141,9 @@ fn ctrl_c_ladder(app: &mut App) -> Action {
 }
 
 fn input_mode(app: &mut App, k: KeyEvent) -> Action {
+    if k.code == KeyCode::Char('y') && k.modifiers.contains(KeyModifiers::CONTROL) {
+        return app.messages.copy().map_or(Action::None, Action::Copy);
+    }
     // Cancel first, then exit.
     if matches!(k.code, KeyCode::Char('c')) && k.modifiers.contains(KeyModifiers::CONTROL) {
         if app.working() {
@@ -168,6 +193,10 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
             return Action::None;
         }
     }
+    if !k.modifiers.contains(KeyModifiers::CONTROL) && app.messages.key(k.code) {
+        dismiss_completion(app);
+        return Action::None;
+    }
     match k.code {
         // Shift-Enter (and Ctrl-Enter, where the terminal reports it)
         // break the line instead of submitting
@@ -196,6 +225,7 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
                 return Action::None;
             }
             app.input.history.push(line.clone());
+            app.messages.bottom();
             input_clear(app);
 
             // submitting a slash command closes the menu — its work is done
@@ -284,12 +314,6 @@ fn input_mode(app: &mut App, k: KeyEvent) -> Action {
             // own affordances, the completion has nothing to point at
             dismiss_completion(app);
             browse(app);
-            Action::None
-        }
-        KeyCode::PageUp => {
-            dismiss_completion(app);
-            browse(app);
-            app.navigation.key(KeyCode::PageUp, app.trace.items.len());
             Action::None
         }
         _ => Action::None,

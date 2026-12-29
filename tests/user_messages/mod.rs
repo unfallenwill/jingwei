@@ -158,8 +158,12 @@ async fn retry_keeps_its_body_and_a_text_answer_can_continue_in_the_same_run() {
     assert_eq!(requests[0]["system"], requests[2]["system"]);
     let tui = requests[0]["system"].as_str().unwrap();
     let plain = requests[3]["system"].as_str().unwrap();
-    assert!(tui.contains("scrollback") && !tui.contains("standard output"));
-    assert!(plain.contains("standard output") && !plain.contains("scrollback"));
+    assert!(
+        tui.contains("expandable")
+            && tui.contains("above your final answer")
+            && !tui.contains("standard output")
+    );
+    assert!(plain.contains("standard output") && !plain.contains("expandable"));
     for prompt in [tui, plain] {
         assert!(prompt.starts_with(include_str!("../../src/agent/system.md").trim_end()));
         assert!(!prompt.contains("AGENTS.md"));
