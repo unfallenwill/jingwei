@@ -277,7 +277,7 @@ impl Transcript {
         } else if self.unread {
             Some("  ↓ New messages · End to return")
         } else if self.focused {
-            Some("  ↑↓ Navigate · Enter Expand · Esc Back · End Latest · F2 Input")
+            Some("  ↑↓ Navigate · Enter Expand · Esc Back · End Latest")
         } else if self.pinned {
             Some("  ↓ Latest · End to return")
         } else {
@@ -498,27 +498,6 @@ impl Transcript {
     /// Handle transcript keys without stealing the editor's history controls.
     pub fn key(&mut self, key: KeyCode) -> bool {
         match key {
-            KeyCode::F(2) => {
-                self.focused = !self.focused;
-                if self.focused {
-                    self.pinned = true;
-                    if self.selected.is_none() {
-                        self.selected = self
-                            .layout
-                            .lines
-                            .iter()
-                            .skip(self.top)
-                            .take(self.height)
-                            .rev()
-                            .find_map(Rendered::target);
-                    }
-                } else {
-                    self.selection = None;
-                    if !self.unread && self.top == self.last_top() {
-                        self.bottom();
-                    }
-                }
-            }
             KeyCode::PageUp | KeyCode::PageDown => {
                 self.focused = true;
                 let step = self.height.saturating_sub(1).max(1) as isize;

@@ -101,10 +101,9 @@ pub fn restore(app: &mut App, header: Value, history: Vec<Entry>) {
     let Some(last) = history.last().map(|e| e.run_id) else {
         return;
     };
-    app.rows.push(Row::Summary(format!(
-        "Resumed · {} previous tasks · Ctrl+O Trace",
-        last
-    )));
+    let noun = if last == 1 { "task" } else { "tasks" };
+    app.rows
+        .push(Row::Summary(format!("Resumed · {last} previous {noun}")));
     let mut open = None;
     for e in history {
         if open.is_some_and(|id| id != e.run_id) {
@@ -622,7 +621,7 @@ mod tests {
             assert_eq!(pane(&restored), before);
             assert!(!restored.messages.is_focused());
             if with_tools {
-                navigate(&mut restored, &[KeyCode::F(2), KeyCode::Enter]);
+                click(&mut restored, "▸ Read 精卫.md");
                 assert!(pane(&restored).contains("✓ Read"));
                 navigate(&mut restored, &[KeyCode::Esc]);
                 assert!(pane(&restored).contains("▸ Read 精卫.md"));
@@ -716,7 +715,7 @@ mod tests {
         assert!(out.contains("▸ Read ×100 file0 · Searched ×50 file1"));
         assert!(out.ends_with("• finished\n\n  Worked for 4s"));
         assert_eq!(out.lines().filter(|s| !s.trim().is_empty()).count(), 4);
-        navigate(&mut a, &[KeyCode::F(2), KeyCode::Enter]);
+        click(&mut a, "▸ Read ×100");
         assert_eq!(rows(&a).matches("✓").count(), 150);
         assert!(!rows(&a).contains("source"));
         assert_eq!(a.status.total.input, 20);
@@ -918,7 +917,7 @@ mod tests {
         assert!(rows(&a).contains("• Done\n\n  Worked for"));
         assert!(rows(&a).contains("src/undo.ts") && !rows(&a).contains("5000"));
         use KeyCode::*;
-        navigate(&mut a, &[F(2), Enter]);
+        navigate(&mut a, &[PageUp, Up, Enter]);
         let calls = rows(&a);
         assert!(calls.contains("✓ Grep UNDO_MS in src/"));
         assert!(calls.contains("✓ Read src/undo.ts · 12"));
@@ -1050,11 +1049,16 @@ mod tests {
         }));
         let mut a = App::new();
         restore(&mut a, json!({}), history);
-        assert!(rows(&a).contains("work.rs · Edit result unknown"));
-        assert!(!rows(&a).contains("pending"));
-        assert_eq!(rows(&a).matches("  review").count(), 2);
-        assert!(rows(&a).contains("earlier answer"));
-        assert!(rows(&a).contains("past note"));
+        let out = rows(&a);
+        assert_eq!(
+            out.lines().next().unwrap().trim(),
+            "Resumed · 2 previous tasks"
+        );
+        assert!(out.contains("work.rs · Edit result unknown"));
+        assert!(!out.contains("pending"));
+        assert_eq!(out.matches("  review").count(), 2);
+        assert!(out.contains("earlier answer"));
+        assert!(out.contains("past note"));
         assert!(trace::render(&mut a, 80, 24)
             .iter()
             .any(|l| l.to_string().contains("earlier answer")));

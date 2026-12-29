@@ -36,7 +36,7 @@ fn cache_pct(total: &Usage) -> Option<f64> {
 }
 
 /// Keep identity on the left and usage on the right. On narrow terminals
-/// drop hints, identity and cache in that order to preserve the context gauge.
+/// drop identity first, then cache, to preserve the context gauge.
 fn status_row(app: &App, w: usize) -> Line<'static> {
     let info = &app.info;
     let mut identity = Line::default();
@@ -81,14 +81,6 @@ fn status_row(app: &App, w: usize) -> Line<'static> {
     }
     let space = w.saturating_sub(identity.width() + usage.width());
     if !identity.spans.is_empty() && space >= 4 {
-        let hint = if usage.spans.is_empty() {
-            "F2 History · Ctrl+O Trace"
-        } else {
-            " · F2 History · Ctrl+O Trace"
-        };
-        if space >= disp_width(hint) + 6 {
-            usage.push_span(Span::styled(hint, THEME.muted));
-        }
         identity.spans.insert(0, Span::raw("  "));
     } else if !usage.spans.is_empty() || identity.width() > w {
         identity = Line::default();
@@ -657,14 +649,36 @@ mod tests {
     }
 
     #[test]
+    fn f2_leaves_the_editor_and_history_focus_unchanged() {
+        let mut a = App::new();
+        informed(&mut a);
+        type_str(&mut a, "draft");
+        for editing in [true, false] {
+            if !editing {
+                update(&mut a, key(KeyCode::PageUp, KeyModifiers::NONE));
+            }
+            let before = frame(&mut a, 100, 24);
+            assert_eq!(before.cursor.is_some(), editing);
+            update(&mut a, key(KeyCode::F(2), KeyModifiers::NONE));
+            let after = frame(&mut a, 100, 24);
+            assert_eq!(after.cursor, before.cursor);
+            assert_eq!(after.lines, before.lines);
+            assert!(!after.lines.last().unwrap().to_string().contains("F2"));
+        }
+        update(&mut a, key(KeyCode::End, KeyModifiers::NONE));
+        assert!(frame(&mut a, 100, 24).cursor.is_some());
+        assert_eq!(a.input.text, "draft");
+    }
+
+    #[test]
     fn bar_segments_appear_as_data_arrives() {
         // nothing known, nothing happening: the bar says nothing
         assert_eq!(bar_text(&App::new(), BAR_W), "");
-        // With no traffic, only identity and the shortcut are available.
+        // Before the first request the bar shows only the model.
         let mut a = App::new();
         informed(&mut a);
         let bar = bar_text(&a, BAR_W);
-        assert!(bar.starts_with("  test-model") && bar.ends_with("Ctrl+O Trace"));
+        assert_eq!(bar.trim_end(), "  test-model");
         assert_eq!(disp_width(&bar), BAR_W);
         // traffic without cache: still no cache segment (a permanent
         // "cache 0.00%" on non-caching endpoints is noise) — and the session
@@ -779,29 +793,15 @@ mod tests {
             ..Usage::default()
         };
 
-        // wide: identity on the left, usage and shortcut on the right
+        // A wide bar keeps the model on the left and usage on the right.
         let wide = bar_text(&a, 120);
-        assert!(
-            wide.contains("test-model")
-                && wide.contains("cache 30.77%")
-                && wide.contains("ctx 45.0k/1.0M"),
-            "{wide}"
-        );
-        assert!(
-            wide.starts_with("  test-model") && wide.ends_with("Ctrl+O Trace"),
-            "{wide}"
-        );
+        assert!(wide.starts_with("  test-model"), "{wide}");
+        assert!(wide.ends_with("cache 30.77% · ctx 45.0k/1.0M"), "{wide}");
+        assert_eq!(disp_width(&wide), 120);
 
-        // narrower: identity and the shortcut disappear
+        // Drop the model first when space is limited.
         let mid = bar_text(&a, 38);
-        assert!(
-            !mid.contains("test-model") && !mid.contains("Trace"),
-            "model shed: {mid}"
-        );
-        assert!(
-            mid.contains("cache 30.77%") && mid.contains("ctx 45.0k/1.0M"),
-            "{mid}"
-        );
+        assert_eq!(mid.trim_start(), "cache 30.77% · ctx 45.0k/1.0M");
 
         // narrower still: then the cache rate — the ctx gauge is
         // the ledger's last survivor, the one reading that changes what

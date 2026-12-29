@@ -193,7 +193,7 @@ fn handle(
     };
     const HELP: &str = concat!(
         "/model [provider/model] · /effort [level|default] · ",
-        "changes start a new session · F2 History · Enter Expand · End Latest · Ctrl+Y Copy selection · Ctrl+O Trace · /help · /quit"
+        "changes start a new session · PgUp/PgDn Scroll · Enter Expand · End Latest · Ctrl+Y Copy selection · Ctrl+O Trace · /help · /quit"
     );
     if let Some(rest) = line.strip_prefix('/') {
         let mut words = rest.split_whitespace();
